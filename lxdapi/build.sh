@@ -45,7 +45,7 @@ ls -lh lxdapi-* | awk '{print $9 " (" $5 ")"}'
 
 echo ""
 echo "清理临时文件..."
-rm -rf cmd/lxdapi/templates
+rm -rf cmd/lxdapi/templates cmd/lxdapi/static
 echo "✓ 临时文件已清理"
 
 echo ""
@@ -54,52 +54,44 @@ echo "开始打包..."
 rm -rf release
 mkdir -p release
 
-echo "打包 amd64 版本..."
-mkdir -p release/lxdapi-amd64
-cp lxdapi-amd64 release/lxdapi-amd64/
-cp -r configs release/lxdapi-amd64/
+pack_arch() (
+    local arch="$1"
+    local package="lxdapi-$arch"
+    local package_dir="release/$package"
+    local archive="lxdapi-linux-$arch.tar.gz"
+    local firewall_dir="$package_dir/plugins/opengfw"
+    local nginx_dir="$package_dir/plugins/nginx"
+    local firewall_binary="OpenGFW-linux-$arch"
+    local script
 
-mkdir -p release/lxdapi-amd64/plugins/opengfw/bin
-mkdir -p release/lxdapi-amd64/plugins/opengfw/data
-cp plugins/opengfw/bin/OpenGFW-linux-amd64 release/lxdapi-amd64/plugins/opengfw/bin/
-cp plugins/opengfw/data/*.dat release/lxdapi-amd64/plugins/opengfw/data/
+    echo "打包 $arch 版本..."
+    mkdir -p "$firewall_dir/bin" "$firewall_dir/data" "$nginx_dir/conf/sites" "$nginx_dir/ssl"
+    cp "$package" "$package_dir/"
+    cp -r configs "$package_dir/"
+    cp "plugins/opengfw/bin/$firewall_binary" "$firewall_dir/bin/"
+    cp plugins/opengfw/data/*.dat "$firewall_dir/data/"
+    chmod +x "$firewall_dir/bin/$firewall_binary"
 
-mkdir -p release/lxdapi-amd64/plugins/nginx/conf/sites
-mkdir -p release/lxdapi-amd64/plugins/nginx/ssl
-cp plugins/nginx/*.tmpl release/lxdapi-amd64/plugins/nginx/ 2>/dev/null || true
-cp plugins/nginx/*.md release/lxdapi-amd64/plugins/nginx/ 2>/dev/null || true
-cp plugins/nginx/*.sh release/lxdapi-amd64/plugins/nginx/ 2>/dev/null || true
-chmod +x release/lxdapi-amd64/plugins/nginx/*.sh 2>/dev/null || true
+    shopt -s nullglob
+    cp plugins/nginx/*.tmpl plugins/nginx/*.md plugins/nginx/*.sh "$nginx_dir/"
+    for script in "$nginx_dir"/*.sh; do
+        chmod +x "$script"
+    done
 
-cd release
-tar -czf lxdapi-linux-amd64.tar.gz lxdapi-amd64
-rm -rf lxdapi-amd64
-cd ..
-echo "✓ lxdapi-linux-amd64.tar.gz 打包完成"
+    tar -czf "release/$archive" -C release "$package"
+    rm -rf "$package_dir"
+    echo "[正确] $archive 打包完成"
+)
 
-echo "打包 arm64 版本..."
-mkdir -p release/lxdapi-arm64
-cp lxdapi-arm64 release/lxdapi-arm64/
-cp -r configs release/lxdapi-arm64/
-
-mkdir -p release/lxdapi-arm64/plugins/opengfw/bin
-mkdir -p release/lxdapi-arm64/plugins/opengfw/data
-cp plugins/opengfw/bin/OpenGFW-linux-arm64 release/lxdapi-arm64/plugins/opengfw/bin/
-cp plugins/opengfw/data/*.dat release/lxdapi-arm64/plugins/opengfw/data/
-
-mkdir -p release/lxdapi-arm64/plugins/nginx/conf/sites
-mkdir -p release/lxdapi-arm64/plugins/nginx/ssl
-cp plugins/nginx/*.tmpl release/lxdapi-arm64/plugins/nginx/ 2>/dev/null || true
-cp plugins/nginx/*.md release/lxdapi-arm64/plugins/nginx/ 2>/dev/null || true
-cp plugins/nginx/*.sh release/lxdapi-arm64/plugins/nginx/ 2>/dev/null || true
-chmod +x release/lxdapi-arm64/plugins/nginx/*.sh 2>/dev/null || true
-
-cd release
-tar -czf lxdapi-linux-arm64.tar.gz lxdapi-arm64
-rm -rf lxdapi-arm64
-cd ..
-echo "✓ lxdapi-linux-arm64.tar.gz 打包完成"
+pack_arch amd64
+pack_arch arm64
 
 echo ""
 echo "所有文件已打包到 release 目录："
 ls -lh release/*.tar.gz | awk '{print $9 " (" $5 ")"}'
+
+(
+    cd release
+    sha256sum -- *.tar.gz > sha256sums.txt
+    cat sha256sums.txt
+)

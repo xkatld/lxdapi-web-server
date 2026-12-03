@@ -16,6 +16,7 @@ INSTALL_DIR="/opt/lxdapi"
 CONFIG_FILE="$INSTALL_DIR/configs/config.yaml"
 BACKUP_DIR="$INSTALL_DIR/backup"
 SERVICE_NAME="lxdapi"
+UPDATED_FILES=()
 
 check_environment() {
     info "检测运行环境..."
@@ -100,66 +101,122 @@ stop_service() {
     fi
 }
 
+list_plugin_files() {
+    local root_dir="$1" file
+
+    for file in "$root_dir"/plugins/nginx/*.{tmpl,md,sh} \
+        "$root_dir/plugins/opengfw/bin/OpenGFW-linux-$ARCH" \
+        "$root_dir"/plugins/opengfw/data/*.dat; do
+        if [[ -f "$file" || -L "$file" ]]; then
+            printf '%s\0' "${file#"$root_dir"/}"
+        fi
+    done
+}
+
 backup_files() {
+    local file
     info "备份当前文件..."
     
     BACKUP_TIME=$(date +%Y%m%d_%H%M%S)
     BACKUP_PATH="$BACKUP_DIR/$BACKUP_TIME"
-    mkdir -p "$BACKUP_PATH"
+    mkdir -p "$BACKUP_DIR" && mkdir "$BACKUP_PATH" || return 1
     
-    cp "$CONFIG_FILE" "$BACKUP_PATH/config.yaml"
+    cp "$CONFIG_FILE" "$BACKUP_PATH/config.yaml" || return 1
     ok "配置文件已备份到: $BACKUP_PATH/config.yaml"
     
-    if [ -f "$INSTALL_DIR/lxdapi-$ARCH" ]; then
-        cp "$INSTALL_DIR/lxdapi-$ARCH" "$BACKUP_PATH/lxdapi-$ARCH"
+    if [[ -f "$INSTALL_DIR/lxdapi-$ARCH" || -L "$INSTALL_DIR/lxdapi-$ARCH" ]]; then
+        cp -aT "$INSTALL_DIR/lxdapi-$ARCH" "$BACKUP_PATH/lxdapi-$ARCH" || return 1
         ok "二进制文件已备份"
     fi
     
     if [ -d "$INSTALL_DIR/certs" ]; then
-        cp -r "$INSTALL_DIR/certs" "$BACKUP_PATH/certs"
+        cp -r "$INSTALL_DIR/certs" "$BACKUP_PATH/certs" || return 1
         ok "证书文件已备份"
     fi
     
     if [ -f "$INSTALL_DIR/lxdapi.db" ]; then
-        cp "$INSTALL_DIR/lxdapi.db" "$BACKUP_PATH/lxdapi.db"
+        cp "$INSTALL_DIR/lxdapi.db" "$BACKUP_PATH/lxdapi.db" || return 1
         ok "数据库文件已备份"
     fi
+
+    while IFS= read -r -d '' file; do
+        mkdir -p "$BACKUP_PATH/${file%/*}" || return 1
+        cp -aT "$INSTALL_DIR/$file" "$BACKUP_PATH/$file" || return 1
+    done < <(list_plugin_files "$INSTALL_DIR")
+    ok "插件静态资源备份完成"
+}
+
+install_update_file() {
+    local release_dir="$1" file="$2" mode="$3"
+
+    if [[ -L "$release_dir/$file" || -d "$INSTALL_DIR/$file" ]]; then
+        warn "无法更新文件: $file"
+        return 1
+    fi
+
+    UPDATED_FILES+=("$file")
+    install -m "$mode" -T "$release_dir/$file" "$INSTALL_DIR/$file"
+}
+
+update_files() {
+    local release_dir="$1" dir file mode
+
+    for dir in plugins plugins/nginx plugins/opengfw plugins/opengfw/bin plugins/opengfw/data; do
+        if [[ -L "$INSTALL_DIR/$dir" ]]; then
+            warn "插件目录为符号链接: $dir"
+            return 1
+        fi
+    done
+
+    install_update_file "$release_dir" "lxdapi-$ARCH" 755 || return 1
+    mkdir -p "$INSTALL_DIR/plugins/nginx" "$INSTALL_DIR/plugins/opengfw/bin" "$INSTALL_DIR/plugins/opengfw/data" || return 1
+
+    while IFS= read -r -d '' file; do
+        case "$file" in
+            *.sh|plugins/opengfw/bin/*) mode=755 ;;
+            *) mode=644 ;;
+        esac
+        install_update_file "$release_dir" "$file" "$mode" || return 1
+    done < <(list_plugin_files "$release_dir")
 }
 
 download_latest() {
+    local download_url temp_dir release_dir
     info "下载版本 $UPDATE_VERSION..."
     
-    DOWNLOAD_URL="${BASE_URL}/${UPDATE_VERSION}/lxdapi-linux-${ARCH}.tar.gz"
-    info "下载地址: $DOWNLOAD_URL"
+    download_url="${BASE_URL}/${UPDATE_VERSION}/lxdapi-linux-${ARCH}.tar.gz"
+    info "下载地址: $download_url"
+    temp_dir=$(mktemp -d) || return 1
+    release_dir="$temp_dir/release"
     
-    TEMP_FILE=$(mktemp)
-    TEMP_DIR=$(mktemp -d)
-    
-    if wget -q --show-progress -O "$TEMP_FILE" "$DOWNLOAD_URL" 2>&1; then
-        ok "下载完成"
-    else
-        rm -f "$TEMP_FILE"
-        rm -rf "$TEMP_DIR"
-        err "下载失败"
+    if ! wget -q --show-progress -O "$temp_dir/package.tar.gz" "$download_url" 2>&1; then
+        rm -rf -- "$temp_dir"
+        warn "下载失败"
+        return 1
     fi
+    ok "下载完成"
     
     info "解压文件..."
-    tar -xzf "$TEMP_FILE" -C "$TEMP_DIR" --strip-components=1
-    
-    if [ ! -f "$TEMP_DIR/lxdapi-$ARCH" ]; then
-        rm -f "$TEMP_FILE"
-        rm -rf "$TEMP_DIR"
-        err "解压后未找到可执行文件"
+    if ! mkdir "$release_dir" || ! tar -xzf "$temp_dir/package.tar.gz" -C "$release_dir" --strip-components=1; then
+        rm -rf -- "$temp_dir"
+        warn "解压失败"
+        return 1
+    fi
+    if [ ! -f "$release_dir/lxdapi-$ARCH" ]; then
+        rm -rf -- "$temp_dir"
+        warn "解压后未找到可执行文件"
+        return 1
     fi
     
     ok "解压完成"
     
     info "更新文件..."
-    cp "$TEMP_DIR/lxdapi-$ARCH" "$INSTALL_DIR/lxdapi-$ARCH"
-    chmod +x "$INSTALL_DIR/lxdapi-$ARCH"
-    
-    rm -f "$TEMP_FILE"
-    rm -rf "$TEMP_DIR"
+    if ! update_files "$release_dir"; then
+        rm -rf -- "$temp_dir"
+        warn "文件更新失败"
+        return 1
+    fi
+    rm -rf -- "$temp_dir"
     
     ok "文件更新完成"
 }
@@ -333,7 +390,7 @@ start_service() {
     else
         warn "服务启动失败，查看日志:"
         journalctl -u $SERVICE_NAME -n 10 --no-pager
-        err "请检查配置或手动启动服务"
+        return 1
     fi
 }
 
@@ -352,19 +409,30 @@ show_result() {
 }
 
 rollback() {
+    local file restore_failed=0
     warn "执行回滚..."
     
     if [ -z "$BACKUP_PATH" ] || [ ! -d "$BACKUP_PATH" ]; then
         err "无法回滚：备份目录不存在"
     fi
     
-    if [ -f "$BACKUP_PATH/lxdapi-$ARCH" ]; then
-        cp "$BACKUP_PATH/lxdapi-$ARCH" "$INSTALL_DIR/lxdapi-$ARCH"
-        chmod +x "$INSTALL_DIR/lxdapi-$ARCH"
-        ok "已恢复二进制文件"
+    for file in "${UPDATED_FILES[@]}"; do
+        if [[ -e "$BACKUP_PATH/$file" || -L "$BACKUP_PATH/$file" ]]; then
+            if cp -aT --remove-destination "$BACKUP_PATH/$file" "$INSTALL_DIR/$file"; then
+                continue
+            fi
+        elif rm -f -- "$INSTALL_DIR/$file"; then
+            continue
+        fi
+        warn "文件回滚失败: $file"
+        restore_failed=1
+    done
+
+    if [ "$restore_failed" -ne 0 ]; then
+        err "回滚失败，请检查备份目录: $BACKUP_PATH"
     fi
     
-    systemctl start $SERVICE_NAME
+    systemctl start "$SERVICE_NAME" || err "回滚后服务启动失败"
     ok "回滚完成"
 }
 
@@ -392,15 +460,21 @@ main() {
     
     echo
     stop_service
-    backup_files
+    if ! backup_files; then
+        systemctl start "$SERVICE_NAME" || warn "备份失败后服务启动失败"
+        err "文件备份失败"
+    fi
     
     if download_latest; then
         check_acme_config
-        start_service
-        show_result
-    else
-        rollback
+        if start_service; then
+            show_result
+            return 0
+        fi
+        systemctl stop "$SERVICE_NAME" || err "无法停止 $SERVICE_NAME 服务以执行回滚"
     fi
+    rollback
+    exit 1
 }
 
 main "$@"

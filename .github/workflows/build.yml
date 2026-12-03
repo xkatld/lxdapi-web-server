@@ -25,4 +25,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: binaries
-          path: lxdapi/release/*.tar.gz
+          path: |
+            lxdapi/release/*.tar.gz
+            lxdapi/release/sha256sums.txt
