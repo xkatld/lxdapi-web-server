@@ -5,6 +5,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"lxdapi/internal/db"
 	"lxdapi/internal/executor"
+	"lxdapi/internal/lxc"
 	"lxdapi/internal/service"
 	"lxdapi/internal/traffic"
 	"lxdapi/models"
@@ -12,10 +13,9 @@ import (
 	"lxdapi/pkg/response"
 )
 
-// ListContainers 获取容器列表
 func ListContainers(c *gin.Context) {
 	userID := c.Query("user_id")
-	
+
 	containers, err := service.ListContainersByUser(userID)
 	if err != nil {
 		logger.Error("获取容器列表失败: %v", err)
@@ -29,7 +29,6 @@ func ListContainers(c *gin.Context) {
 	})
 }
 
-// GetContainer 获取容器详情
 func GetContainer(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -55,7 +54,6 @@ func GetContainer(c *gin.Context) {
 	response.Success(c, info)
 }
 
-// DeleteContainer 删除容器
 func DeleteContainer(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -91,7 +89,6 @@ func DeleteContainer(c *gin.Context) {
 	})
 }
 
-// ContainerAction 容器操作统一接口
 func ContainerAction(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -177,23 +174,20 @@ func ContainerAction(c *gin.Context) {
 		}
 		c.ShouldBindJSON(&req)
 
-		finalImage := req.Image
-		if finalImage == "" {
-			finalImage = container.Image
-		}
+		caller := service.ContainerCaller{Role: "admin"}
 
 		params := map[string]interface{}{
 			"container_name": name,
 			"original_image": container.Image,
-			"new_image":      finalImage,
+			"new_image":      req.Image,
 			"password_set":   req.Password != "",
 			"user_id":        userID,
-			"image":          finalImage,
+			"image":          req.Image,
 			"password":       req.Password,
 		}
 
-		task, err := executor.CreateTask(name, "reinstall", userID, params, func(ctx context.Context) error {
-			return svc.Reinstall(ctx, name, req.Image, req.Password)
+		task, err := service.QueueContainerTask(name, "reinstall", userID, caller, params, func(ctx context.Context) error {
+			return svc.ReinstallAs(ctx, caller, name, req.Image, req.Password)
 		})
 		if err != nil {
 			logger.Error("创建重装任务失败: %v", err)
@@ -243,7 +237,6 @@ func ContainerAction(c *gin.Context) {
 	}
 }
 
-// GetContainerCredential 获取容器凭证
 func GetContainerCredential(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -267,7 +260,6 @@ func GetContainerCredential(c *gin.Context) {
 	})
 }
 
-// RegenerateContainerCredential 重新生成容器凭证
 func RegenerateContainerCredential(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -289,7 +281,6 @@ func RegenerateContainerCredential(c *gin.Context) {
 	})
 }
 
-// GetContainerConfig 获取容器配置
 func GetContainerConfig(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -308,7 +299,6 @@ func GetContainerConfig(c *gin.Context) {
 	response.Success(c, config)
 }
 
-// UpdateContainerConfig 更新容器配置
 func UpdateContainerConfig(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -335,8 +325,9 @@ func UpdateContainerConfig(c *gin.Context) {
 		"config":         req,
 	}
 
-	task, err := executor.CreateTask(name, "update_config", container.UserID, params, func(ctx context.Context) error {
-		_, err := svc.UpdateConfig(ctx, name, &req)
+	caller := service.ContainerCaller{Role: "admin"}
+	task, err := service.QueueContainerTask(name, "update_config", container.UserID, caller, params, func(ctx context.Context) error {
+		_, err := svc.UpdateConfigAs(ctx, caller, name, &req)
 		return err
 	})
 	if err != nil {
@@ -353,7 +344,6 @@ func UpdateContainerConfig(c *gin.Context) {
 	})
 }
 
-// GetContainerIP 获取容器IP
 func GetContainerIP(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -381,7 +371,6 @@ func GetContainerIP(c *gin.Context) {
 	response.Success(c, result)
 }
 
-// AllocateContainerIP 分配容器IP
 func AllocateContainerIP(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -445,7 +434,7 @@ func AllocateContainerIP(c *gin.Context) {
 func GetContainerDNS(c *gin.Context) {
 	name := c.Param("name")
 	ctx := context.Background()
-	
+
 	lxcClient := service.NewContainerService().GetLXCClient()
 	dnsServers, err := lxcClient.GetContainerDNS(ctx, name)
 	if err != nil {
@@ -453,7 +442,7 @@ func GetContainerDNS(c *gin.Context) {
 		response.Error(c, 500, "获取容器DNS失败")
 		return
 	}
-	
+
 	response.Success(c, gin.H{
 		"container": name,
 		"dns":       dnsServers,
@@ -462,7 +451,7 @@ func GetContainerDNS(c *gin.Context) {
 
 func SetContainerDNS(c *gin.Context) {
 	name := c.Param("name")
-	
+
 	var req struct {
 		DNS []string `json:"dns" binding:"required"`
 	}
@@ -470,21 +459,21 @@ func SetContainerDNS(c *gin.Context) {
 		response.Error(c, 400, "参数错误")
 		return
 	}
-	
-	if len(req.DNS) == 0 {
-		response.Error(c, 400, "DNS服务器列表不能为空")
+
+	if err := lxc.ValidateDNSServers(req.DNS); err != nil {
+		response.Error(c, 400, err.Error())
 		return
 	}
-	
+
 	ctx := context.Background()
 	lxcClient := service.NewContainerService().GetLXCClient()
-	
+
 	if err := lxcClient.SetContainerDNS(ctx, name, req.DNS); err != nil {
 		logger.Error("设置容器DNS失败: %v", err)
 		response.Error(c, 500, "设置容器DNS失败")
 		return
 	}
-	
+
 	logger.OK("容器 %s DNS设置成功: %v", name, req.DNS)
 	response.Success(c, gin.H{
 		"container": name,

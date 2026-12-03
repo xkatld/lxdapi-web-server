@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"lxdapi/internal/db"
 	"lxdapi/internal/lxc"
 	"lxdapi/models"
@@ -149,13 +151,17 @@ func DeleteContainerCache(name string) {
 }
 
 func CheckContainerTrafficLock(container models.Container) (bool, string) {
+	return CheckContainerTrafficLockWithDB(db.DB, container)
+}
+
+func CheckContainerTrafficLockWithDB(connection *gorm.DB, container models.Container) (bool, string) {
 	var traffic models.Traffic
-	if err := db.DB.Where("container_name = ?", container.Name).First(&traffic).Error; err == nil && traffic.Locked {
+	if err := connection.Where("container_name = ?", container.Name).First(&traffic).Error; err == nil && traffic.Locked {
 		return true, "容器流量已超限并被锁定，无法执行此操作"
 	}
 	if container.UserID != "" {
 		var user models.User
-		if err := db.DB.Where("username = ?", container.UserID).First(&user).Error; err == nil && user.TrafficLocked {
+		if err := connection.Where("username = ?", container.UserID).First(&user).Error; err == nil && user.TrafficLocked {
 			return true, "用户流量已超限并被锁定，无法执行此操作"
 		}
 	}
@@ -164,7 +170,7 @@ func CheckContainerTrafficLock(container models.Container) (bool, string) {
 
 func RefreshAllContainersCache(ctx context.Context) (int, int, error) {
 	lxcClient := lxc.NewClient()
-	
+
 	containerNames, err := lxcClient.ListAllContainers(ctx)
 	if err != nil {
 		return 0, 0, fmt.Errorf("获取容器列表失败: %v", err)
@@ -308,20 +314,20 @@ func parseCPULimit(limit string) int {
 
 func getContainerCPUUsagePercent(ctx context.Context, containerName string) float64 {
 	lxcClient := lxc.NewClient()
-	
+
 	output, err := lxcClient.ExecInContainer(ctx, containerName, []string{"sh", "-c", "vmstat 1 2 | tail -1 | awk '{print $15}'"})
 	if err != nil {
 		logger.Warn("获取容器 %s CPU使用率失败: %v", containerName, err)
 		return 0
 	}
-	
+
 	idleStr := strings.TrimSpace(output)
 	idlePercent, err := strconv.ParseFloat(idleStr, 64)
 	if err != nil {
 		logger.Warn("解析容器 %s CPU idle值失败: %v, 输出: %s", containerName, err, idleStr)
 		return 0
 	}
-	
+
 	cpuUsage := 100 - idlePercent
 	if cpuUsage < 0 {
 		cpuUsage = 0
@@ -329,7 +335,7 @@ func getContainerCPUUsagePercent(ctx context.Context, containerName string) floa
 	if cpuUsage > 100 {
 		cpuUsage = 100
 	}
-	
+
 	return cpuUsage
 }
 

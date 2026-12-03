@@ -1,17 +1,20 @@
 package core
 
 import (
-	"gopkg.in/yaml.v3"
+	"fmt"
 	"os"
+	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	System   SystemConfig   `yaml:"system"`
-	LXC      LXCConfig      `yaml:"lxc"`
-	Traffic  TrafficConfig  `yaml:"traffic"`
-	Task     TaskConfig     `yaml:"task"`
-	Admin    AdminConfig    `yaml:"admin"`
-	Plugins  PluginsConfig  `yaml:"plugins"`
+	System  SystemConfig  `yaml:"system"`
+	LXC     LXCConfig     `yaml:"lxc"`
+	Traffic TrafficConfig `yaml:"traffic"`
+	Task    TaskConfig    `yaml:"task"`
+	Admin   AdminConfig   `yaml:"admin"`
+	Plugins PluginsConfig `yaml:"plugins"`
 }
 
 type SystemConfig struct {
@@ -74,10 +77,12 @@ type RedisConfig struct {
 }
 
 type DatabaseConfig struct {
-	Type     string `yaml:"type"`
-	SQLite   SQLiteConfig   `yaml:"sqlite"`
-	MySQL    MySQLConfig    `yaml:"mysql"`
-	Postgres PostgresConfig `yaml:"postgres"`
+	Type         string         `yaml:"type"`
+	MaxOpenConns int            `yaml:"max_open_conns"`
+	MaxIdleConns int            `yaml:"max_idle_conns"`
+	SQLite       SQLiteConfig   `yaml:"sqlite"`
+	MySQL        MySQLConfig    `yaml:"mysql"`
+	Postgres     PostgresConfig `yaml:"postgres"`
 }
 
 type SQLiteConfig struct {
@@ -102,8 +107,9 @@ type PostgresConfig struct {
 }
 
 type PluginsConfig struct {
-	Nginx PluginConfig     `yaml:"nginx"`
-	Acme  AcmePluginConfig `yaml:"acme"`
+	Nginx   PluginConfig     `yaml:"nginx"`
+	Acme    AcmePluginConfig `yaml:"acme"`
+	OpenGFW *PluginConfig    `yaml:"opengfw"`
 }
 
 type PluginConfig struct {
@@ -129,7 +135,55 @@ func LoadConfig(path string) error {
 	if err != nil {
 		return err
 	}
-	GlobalConfig = &Config{}
-	return yaml.Unmarshal(data, GlobalConfig)
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("配置文件格式错误")
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	GlobalConfig = &cfg
+	return nil
 }
 
+func ValidSecret(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || (strings.HasPrefix(trimmed, "__") && strings.HasSuffix(trimmed, "__")) {
+		return false
+	}
+	switch strings.ToLower(trimmed) {
+	case "changeme", "change_me", "change-me", "replace_me", "replace-me", "your_api_hash", "your_session_secret":
+		return false
+	}
+	return true
+}
+
+func (c *Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("配置未加载")
+	}
+	if !ValidSecret(c.System.Security.APIHash) {
+		return fmt.Errorf("系统接口密钥为空或仍为占位值")
+	}
+	if !ValidSecret(c.Admin.SessionSecret) {
+		return fmt.Errorf("会话密钥为空或仍为占位值")
+	}
+	if c.Admin.Enabled && (!ValidSecret(c.Admin.Username) || !ValidSecret(c.Admin.Password)) {
+		return fmt.Errorf("管理员凭证为空或仍为占位值")
+	}
+	cfg := c.System.Database
+	switch cfg.Type {
+	case "", "sqlite":
+	case "mysql":
+		if !ValidSecret(cfg.MySQL.Password) {
+			return fmt.Errorf("数据库密码为空或仍为占位值")
+		}
+	case "postgres":
+		if !ValidSecret(cfg.Postgres.Password) {
+			return fmt.Errorf("数据库密码为空或仍为占位值")
+		}
+	default:
+		return fmt.Errorf("不支持的数据库类型")
+	}
+	return nil
+}

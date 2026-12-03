@@ -36,10 +36,10 @@ func CreateUser(c *gin.Context) {
 		return
 	}
 
-	allowNesting := false
+	allow_nesting := false
 	memorySwap := true
 	if req.AllowNesting != nil {
-		allowNesting = *req.AllowNesting
+		allow_nesting = *req.AllowNesting
 	}
 	if req.MemorySwap != nil {
 		memorySwap = *req.MemorySwap
@@ -68,7 +68,7 @@ func CreateUser(c *gin.Context) {
 		req.CPUQuota, req.MemoryQuota, req.DiskQuota, req.MaxCPUPerContainer, req.TrafficLimit,
 		req.IPv4PoolLimit, req.IPv4MappingLimit, req.IPv6PoolLimit, req.IPv6MappingLimit,
 		req.ReverseProxyLimit, req.Ingress, req.Egress, req.CPUAllowance,
-		req.IORead, req.IOWrite, req.ProcessesLimit, allowNesting, memorySwap)
+		req.IORead, req.IOWrite, req.ProcessesLimit, allow_nesting, memorySwap)
 	if err != nil {
 		logger.Error("创建用户失败: %v", err)
 		response.Error(c, 500, err.Error())
@@ -154,33 +154,28 @@ func UpdateUser(c *gin.Context) {
 	}
 
 	var req struct {
-		CPUQuota          *int  `json:"cpu_quota"`
-		MemoryQuota       *int  `json:"memory_quota"`
-		DiskQuota         *int  `json:"disk_quota"`
-		TrafficLimit      *int  `json:"traffic_limit"`
-		IPv4PoolLimit     *int  `json:"ipv4_pool_limit"`
-		IPv4MappingLimit  *int  `json:"ipv4_mapping_limit"`
-		IPv6PoolLimit     *int  `json:"ipv6_pool_limit"`
-		IPv6MappingLimit  *int  `json:"ipv6_mapping_limit"`
-		ReverseProxyLimit *int  `json:"reverse_proxy_limit"`
-		Ingress           *int  `json:"ingress"`
-		Egress            *int  `json:"egress"`
-		CPUAllowance      *int  `json:"cpu_allowance"`
-		IORead            *int  `json:"io_read"`
-		IOWrite           *int  `json:"io_write"`
-		ProcessesLimit    *int  `json:"processes_limit"`
-		AllowNesting      *bool `json:"allow_nesting"`
-		MemorySwap        *bool `json:"memory_swap"`
+		CPUQuota          *int    `json:"cpu_quota"`
+		MemoryQuota       *int    `json:"memory_quota"`
+		DiskQuota         *int    `json:"disk_quota"`
+		TrafficLimit      *int    `json:"traffic_limit"`
+		IPv4PoolLimit     *int    `json:"ipv4_pool_limit"`
+		IPv4MappingLimit  *int    `json:"ipv4_mapping_limit"`
+		IPv6PoolLimit     *int    `json:"ipv6_pool_limit"`
+		IPv6MappingLimit  *int    `json:"ipv6_mapping_limit"`
+		ReverseProxyLimit *int    `json:"reverse_proxy_limit"`
+		Ingress           *int    `json:"ingress"`
+		Egress            *int    `json:"egress"`
+		CPUAllowance      *int    `json:"cpu_allowance"`
+		IORead            *int    `json:"io_read"`
+		IOWrite           *int    `json:"io_write"`
+		ProcessesLimit    *int    `json:"processes_limit"`
+		AllowNesting      *bool   `json:"allow_nesting"`
+		MemorySwap        *bool   `json:"memory_swap"`
 		Status            *string `json:"status"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, 400, "参数错误")
-		return
-	}
-
-	if !isAdminAuthLevel(c) && req.AllowNesting != nil {
-		response.Error(c, 403, "系统接口禁止修改或开启嵌套容器权限")
 		return
 	}
 

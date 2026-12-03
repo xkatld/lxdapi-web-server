@@ -142,16 +142,16 @@ func GetUserContainerStats(username string) (count int64, usedCPU, usedMemory, u
 
 func GetUserFullStats(username string) UserResourceStats {
 	var stats UserResourceStats
-	
+
 	var user models.User
 	if err := db.DB.Where("username = ?", username).First(&user).Error; err == nil {
 		stats.UsedTraffic = uint64(user.TrafficUsed * 1024 * 1024 * 1024)
 	}
-	
+
 	var containers []models.Container
 	db.DB.Where("user_id = ?", username).Find(&containers)
 	stats.ContainerCount = int64(len(containers))
-	
+
 	containerNames := make([]string, len(containers))
 	for i, c := range containers {
 		stats.UsedCPU += c.CPU
@@ -159,19 +159,19 @@ func GetUserFullStats(username string) UserResourceStats {
 		stats.UsedDisk += c.Disk
 		containerNames[i] = c.Name
 	}
-	
+
 	if len(containerNames) > 0 {
 		var traffics []models.Traffic
 		db.DB.Where("container_name IN ?", containerNames).Find(&traffics)
 		for _, t := range traffics {
 			stats.UsedTraffic += uint64(t.TotalGB * 1024 * 1024 * 1024)
 		}
-		
+
 		var ipv4Count, ipv6Count, proxyCount int64
 		db.DB.Model(&models.IPv4Binding{}).Where("container_name IN ?", containerNames).Count(&ipv4Count)
 		db.DB.Model(&models.IPv6Binding{}).Where("container_name IN ?", containerNames).Count(&ipv6Count)
 		db.DB.Model(&models.ReverseProxy{}).Where("container_name IN ?", containerNames).Count(&proxyCount)
-		
+
 		var ipv4Mappings []models.PortMappingV4
 		db.DB.Where("container_name IN ?", containerNames).Find(&ipv4Mappings)
 		ipv4RuleMap := make(map[string]int)
@@ -189,7 +189,7 @@ func GetUserFullStats(username string) UserResourceStats {
 		for _, count := range ipv4RuleMap {
 			ipv4MapCount += count
 		}
-		
+
 		var ipv6Mappings []models.PortMappingV6
 		db.DB.Where("container_name IN ?", containerNames).Find(&ipv6Mappings)
 		ipv6RuleMap := make(map[string]int)
@@ -207,14 +207,14 @@ func GetUserFullStats(username string) UserResourceStats {
 		for _, count := range ipv6RuleMap {
 			ipv6MapCount += count
 		}
-		
+
 		stats.UsedIPv4Pool = ipv4Count
 		stats.UsedIPv6Pool = ipv6Count
 		stats.UsedProxy = proxyCount
 		stats.UsedIPv4Map = int64(ipv4MapCount)
 		stats.UsedIPv6Map = int64(ipv6MapCount)
 	}
-	
+
 	return stats
 }
 
@@ -223,12 +223,12 @@ func GetUserWithContainers(userID string) (*models.User, []models.Container, err
 	if err := db.DB.Where("id = ?", userID).First(&user).Error; err != nil {
 		return nil, nil, fmt.Errorf("用户不存在")
 	}
-	
+
 	var containers []models.Container
 	if err := db.DB.Where("user_id = ?", user.Username).Find(&containers).Error; err != nil {
 		return nil, nil, fmt.Errorf("查询容器失败: %v", err)
 	}
-	
+
 	return &user, containers, nil
 }
 
@@ -240,7 +240,10 @@ func UpdateUser(userID string, updates map[string]interface{}) error {
 
 	if newStatus, ok := updates["status"]; ok {
 		oldStatus := user.Status
-		statusStr := newStatus.(string)
+		statusStr, valid := newStatus.(string)
+		if !valid {
+			return fmt.Errorf("用户状态必须为字符串")
+		}
 
 		if oldStatus != statusStr {
 			var containers []models.Container
@@ -279,13 +282,13 @@ func DeleteUser(userID string) error {
 	if err := db.DB.Where("id = ?", userID).First(&user).Error; err != nil {
 		return fmt.Errorf("用户不存在")
 	}
-	
+
 	var count int64
 	db.DB.Model(&models.Container{}).Where("user_id = ?", user.Username).Count(&count)
 	if count > 0 {
 		return fmt.Errorf("该用户有 %d 个容器，无法删除。请先删除或转移该用户的所有容器", count)
 	}
-	
+
 	result := db.DB.Unscoped().Where("id = ?", userID).Delete(&models.User{})
 	if result.Error != nil {
 		return result.Error
@@ -298,12 +301,12 @@ func DeleteUser(userID string) error {
 
 func GetOrCreateUser(username string) (*models.User, error) {
 	var user models.User
-	
+
 	err := db.DB.Where("username = ?", username).First(&user).Error
 	if err == nil {
 		return &user, nil
 	}
-	
+
 	apiKey, err := generateAPIKey()
 	if err != nil {
 		return nil, fmt.Errorf("生成密码失败: %v", err)
@@ -344,4 +347,3 @@ func RegenerateAPIKey(userID, password string) (*models.User, error) {
 
 	return &user, nil
 }
-

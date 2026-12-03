@@ -2,16 +2,21 @@ package user
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/gin-gonic/gin"
+	"io"
 	"lxdapi/internal/cache"
 	"lxdapi/internal/db"
 	"lxdapi/internal/executor"
+	"lxdapi/internal/lxc"
 	"lxdapi/internal/service"
 	"lxdapi/internal/traffic"
 	"lxdapi/models"
 	"lxdapi/pkg/logger"
 	"lxdapi/pkg/response"
+	"strings"
 )
 
 var containerService *service.ContainerService
@@ -20,7 +25,6 @@ func InitContainerService(svc *service.ContainerService) {
 	containerService = svc
 }
 
-// UserCreateContainerRequest 用户创建容器请求（只有9个可见参数）
 type UserCreateContainerRequest struct {
 	Name              string `json:"name" binding:"required"`
 	Password          string `json:"password"`
@@ -36,9 +40,18 @@ type UserCreateContainerRequest struct {
 	ReverseProxyLimit int    `json:"reverse_proxy_limit"`
 }
 
+func has_negative_resource(values ...*int) bool {
+	for _, value := range values {
+		if value != nil && *value < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func CreateContainer(c *gin.Context) {
 	username, _ := c.Get("username")
-	
+
 	user, err := service.GetUserByUsername(username.(string))
 	if err != nil {
 		response.Error(c, 500, "获取用户信息失败")
@@ -51,17 +64,26 @@ func CreateContainer(c *gin.Context) {
 		return
 	}
 
-	if req.CPU < 0 || req.Memory < 0 || req.Disk < 0 || req.TrafficLimit < 0 ||
-		req.IPv4PoolLimit < 0 || req.IPv4MappingLimit < 0 || req.IPv6PoolLimit < 0 ||
-		req.IPv6MappingLimit < 0 || req.ReverseProxyLimit < 0 {
+	if has_negative_resource(&req.CPU, &req.Memory, &req.Disk, &req.TrafficLimit,
+		&req.IPv4PoolLimit, &req.IPv4MappingLimit, &req.IPv6PoolLimit, &req.IPv6MappingLimit, &req.ReverseProxyLimit) {
 		response.Error(c, 400, "资源与限制参数不能为负数")
 		return
 	}
 
-	if code, msg := service.CheckTemplateAccess(req.Image, username.(string)); code != 0 {
-		response.Error(c, code, msg)
+	if !lxc.ValidContainerName(req.Name) {
+		response.Error(c, 400, "容器名称无效")
 		return
 	}
+	if user.ReverseProxyLimit <= 0 && req.ReverseProxyLimit > 0 {
+		response.Error(c, 400, "反向代理限制超过配额")
+		return
+	}
+	image, err := service.ResolveUserTemplate(user.Username, req.Image)
+	if err != nil {
+		write_template_error(c, err)
+		return
+	}
+	caller := service.ContainerCaller{Role: "user", Username: user.Username}
 
 	if user.MaxCPUPerContainer > 0 && req.CPU > user.MaxCPUPerContainer {
 		response.Error(c, 400, fmt.Sprintf("单容器CPU超过限制，最大允许%d核", user.MaxCPUPerContainer))
@@ -110,7 +132,7 @@ func CreateContainer(c *gin.Context) {
 	createReq := &models.CreateContainerRequest{
 		Name:              req.Name,
 		Password:          req.Password,
-		Image:             req.Image,
+		Image:             image,
 		CPU:               req.CPU,
 		Memory:            req.Memory,
 		Disk:              req.Disk,
@@ -128,7 +150,7 @@ func CreateContainer(c *gin.Context) {
 		IORead:            user.IORead,
 		IOWrite:           user.IOWrite,
 		ProcessesLimit:    user.ProcessesLimit,
-		AllowNesting:      false,
+		AllowNesting:      user.AllowNesting,
 		MemorySwap:        user.MemorySwap,
 	}
 
@@ -141,7 +163,7 @@ func CreateContainer(c *gin.Context) {
 		"ingress":             createReq.Ingress,
 		"egress":              createReq.Egress,
 		"traffic_limit":       createReq.TrafficLimit,
-		"allow_nesting":       false,
+		"allow_nesting":       createReq.AllowNesting,
 		"memory_swap":         createReq.MemorySwap,
 		"privileged":          false,
 		"username":            createReq.Username,
@@ -157,8 +179,8 @@ func CreateContainer(c *gin.Context) {
 		"processes_limit":     createReq.ProcessesLimit,
 	}
 
-	task, err := executor.CreateTask(createReq.Name, "create", createReq.Username, params, func(ctx context.Context) error {
-		return containerService.Create(ctx, createReq)
+	task, err := service.QueueContainerTask(createReq.Name, "create", createReq.Username, caller, params, func(ctx context.Context) error {
+		return containerService.CreateAs(ctx, caller, createReq)
 	})
 
 	if err != nil {
@@ -183,7 +205,7 @@ func DeleteContainer(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-	
+
 	container, err := containerService.Get(name)
 	if err != nil {
 		response.Error(c, 404, "容器不存在")
@@ -223,9 +245,9 @@ func DeleteContainer(c *gin.Context) {
 
 func ListContainers(c *gin.Context) {
 	username, _ := c.Get("username")
-	
+
 	allContainers := cache.GetAllContainersCache()
-	
+
 	userContainers := []cache.ContainerCacheJSON{}
 	for _, container := range allContainers {
 		dbContainer, err := containerService.Get(container.Name)
@@ -248,7 +270,7 @@ func GetContainer(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-	
+
 	container, err := containerService.Get(name)
 	if err != nil {
 		logger.Error("获取容器失败: %v", err)
@@ -286,7 +308,7 @@ func ContainerAction(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-	
+
 	container, err := containerService.Get(name)
 	if err != nil {
 		logger.Error("获取容器失败: %v", err)
@@ -343,26 +365,33 @@ func ContainerAction(c *gin.Context) {
 			Image    string `json:"image"`
 			Password string `json:"password"`
 		}
-		c.ShouldBindJSON(&req)
-
-		finalImage, code, msg := service.ResolveReinstallTemplateAccess(req.Image, container.Image, username.(string))
-		if code != 0 {
-			response.Error(c, code, msg)
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			response.Error(c, 400, "重装参数错误")
 			return
 		}
+
+		if req.Image != "" {
+			image, err := service.ResolveUserTemplate(container.UserID, req.Image)
+			if err != nil {
+				write_template_error(c, err)
+				return
+			}
+			req.Image = image
+		}
+		caller := service.ContainerCaller{Role: "user", Username: username.(string)}
 
 		params := map[string]interface{}{
 			"container_name": name,
 			"original_image": container.Image,
-			"new_image":      finalImage,
+			"new_image":      req.Image,
 			"password_set":   req.Password != "",
 			"user_id":        container.UserID,
-			"image":          finalImage,
+			"image":          req.Image,
 			"password":       req.Password,
 		}
 
-		task, err := executor.CreateTask(name, "reinstall", username.(string), params, func(ctx context.Context) error {
-			return containerService.Reinstall(ctx, name, finalImage, req.Password)
+		task, err := service.QueueContainerTask(name, "reinstall", caller.Username, caller, params, func(ctx context.Context) error {
+			return containerService.ReinstallAs(ctx, caller, name, req.Image, req.Password)
 		})
 		if err != nil {
 			logger.Error("创建重装任务失败: %v", err)
@@ -465,12 +494,52 @@ type UserUpdateContainerConfigRequest struct {
 	CPU               *int    `json:"cpu"`
 	Memory            *int    `json:"memory"`
 	Disk              *int    `json:"disk"`
+	Ingress           *int    `json:"ingress"`
+	Egress            *int    `json:"egress"`
+	CPUAllowance      *int    `json:"cpu_allowance"`
+	IORead            *int    `json:"io_read"`
+	IOWrite           *int    `json:"io_write"`
+	ProcessesLimit    *int    `json:"processes_limit"`
+	TrafficLimit      *int    `json:"traffic_limit"`
 	IPv4PoolLimit     *int    `json:"ipv4_pool_limit"`
 	IPv4MappingLimit  *int    `json:"ipv4_mapping_limit"`
 	IPv6PoolLimit     *int    `json:"ipv6_pool_limit"`
 	IPv6MappingLimit  *int    `json:"ipv6_mapping_limit"`
 	ReverseProxyLimit *int    `json:"reverse_proxy_limit"`
 	Remark            *string `json:"remark"`
+	MemorySwap        *bool   `json:"memory_swap"`
+	AllowNesting      *bool   `json:"allow_nesting"`
+}
+
+var err_forbidden_config = errors.New("无权修改特权或嵌套配置")
+
+func bind_user_config(c *gin.Context, allow_nesting bool) (UserUpdateContainerConfigRequest, error) {
+	var req UserUpdateContainerConfigRequest
+	var fields map[string]json.RawMessage
+	if err := c.ShouldBindJSON(&fields); err != nil {
+		return req, err
+	}
+	if fields == nil {
+		return req, fmt.Errorf("配置必须为对象")
+	}
+	for field := range fields {
+		if strings.EqualFold(field, "privileged") || (!allow_nesting && strings.EqualFold(field, "allow_nesting")) {
+			return req, err_forbidden_config
+		}
+	}
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return req, err
+	}
+	return req, json.Unmarshal(data, &req)
+}
+
+func write_template_error(c *gin.Context, err error) {
+	if errors.Is(err, service.ErrTemplateForbidden) {
+		response.Error(c, 403, err.Error())
+		return
+	}
+	response.Error(c, 500, "校验模板权限失败")
 }
 
 func UpdateContainerConfig(c *gin.Context) {
@@ -481,14 +550,17 @@ func UpdateContainerConfig(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-
+	username_str, _ := username.(string)
+	if username_str == "" {
+		response.Error(c, 401, "用户身份无效")
+		return
+	}
 	container, err := containerService.Get(name)
-	if err != nil {
+	if err != nil || container.Name != name {
 		response.Error(c, 404, "容器不存在")
 		return
 	}
-
-	if container.UserID != username.(string) {
+	if container.UserID != username_str {
 		response.Error(c, 403, "无权操作该容器")
 		return
 	}
@@ -498,43 +570,31 @@ func UpdateContainerConfig(c *gin.Context) {
 		return
 	}
 
-	var userReq UserUpdateContainerConfigRequest
-	if err := c.ShouldBindJSON(&userReq); err != nil {
-		response.Error(c, 400, "参数错误: "+err.Error())
-		return
-	}
-
-	if (userReq.CPU != nil && *userReq.CPU < 0) ||
-		(userReq.Memory != nil && *userReq.Memory < 0) ||
-		(userReq.Disk != nil && *userReq.Disk < 0) ||
-		(userReq.IPv4PoolLimit != nil && *userReq.IPv4PoolLimit < 0) ||
-		(userReq.IPv4MappingLimit != nil && *userReq.IPv4MappingLimit < 0) ||
-		(userReq.IPv6PoolLimit != nil && *userReq.IPv6PoolLimit < 0) ||
-		(userReq.IPv6MappingLimit != nil && *userReq.IPv6MappingLimit < 0) ||
-		(userReq.ReverseProxyLimit != nil && *userReq.ReverseProxyLimit < 0) {
-		response.Error(c, 400, "配额参数不能为负数")
-		return
-	}
-
-	req := models.UpdateContainerConfigRequest{
-		CPU:               userReq.CPU,
-		Memory:            userReq.Memory,
-		Disk:              userReq.Disk,
-		IPv4PoolLimit:     userReq.IPv4PoolLimit,
-		IPv4MappingLimit:  userReq.IPv4MappingLimit,
-		IPv6PoolLimit:     userReq.IPv6PoolLimit,
-		IPv6MappingLimit:  userReq.IPv6MappingLimit,
-		ReverseProxyLimit: userReq.ReverseProxyLimit,
-		Remark:            userReq.Remark,
-	}
-
-	user, err := service.GetUserByUsername(username.(string))
+	user, err := service.GetUserByUsername(username_str)
 	if err != nil {
 		response.Error(c, 500, "获取用户信息失败")
 		return
 	}
-
-	stats := service.GetUserFullStats(username.(string))
+	req, err := bind_user_config(c, user.AllowNesting)
+	if errors.Is(err, err_forbidden_config) {
+		response.Error(c, 403, err.Error())
+		return
+	}
+	if err != nil {
+		response.Error(c, 400, "参数错误: "+err.Error())
+		return
+	}
+	if has_negative_resource(req.CPU, req.Memory, req.Disk, req.Ingress, req.Egress, req.CPUAllowance,
+		req.IORead, req.IOWrite, req.ProcessesLimit, req.TrafficLimit, req.IPv4PoolLimit, req.IPv4MappingLimit,
+		req.IPv6PoolLimit, req.IPv6MappingLimit, req.ReverseProxyLimit) {
+		response.Error(c, 400, "资源与限制参数不能为负数")
+		return
+	}
+	if req.ReverseProxyLimit != nil && user.ReverseProxyLimit <= 0 && *req.ReverseProxyLimit > max(container.ReverseProxyLimit, 0) {
+		response.Error(c, 400, "反向代理配额不足")
+		return
+	}
+	stats := service.GetUserFullStats(username_str)
 
 	if req.CPU != nil {
 		if user.MaxCPUPerContainer > 0 && *req.CPU > user.MaxCPUPerContainer {
@@ -638,14 +698,35 @@ func UpdateContainerConfig(c *gin.Context) {
 		}
 	}
 
+	config := models.UpdateContainerConfigRequest{
+		CPU:               req.CPU,
+		Memory:            req.Memory,
+		Disk:              req.Disk,
+		Ingress:           req.Ingress,
+		Egress:            req.Egress,
+		CPUAllowance:      req.CPUAllowance,
+		IORead:            req.IORead,
+		IOWrite:           req.IOWrite,
+		ProcessesLimit:    req.ProcessesLimit,
+		TrafficLimit:      req.TrafficLimit,
+		IPv4PoolLimit:     req.IPv4PoolLimit,
+		IPv4MappingLimit:  req.IPv4MappingLimit,
+		IPv6PoolLimit:     req.IPv6PoolLimit,
+		IPv6MappingLimit:  req.IPv6MappingLimit,
+		ReverseProxyLimit: req.ReverseProxyLimit,
+		Remark:            req.Remark,
+		MemorySwap:        req.MemorySwap,
+		AllowNesting:      req.AllowNesting,
+	}
+	caller := service.ContainerCaller{Role: "user", Username: username_str}
 	params := map[string]interface{}{
 		"container_name": name,
 		"user_id":        container.UserID,
-		"config":         req,
+		"config":         config,
 	}
 
-	task, err := executor.CreateTask(name, "update_config", container.UserID, params, func(ctx context.Context) error {
-		_, err := containerService.UpdateConfig(ctx, name, &req)
+	task, err := service.QueueContainerTask(name, "update_config", container.UserID, caller, params, func(ctx context.Context) error {
+		_, err := containerService.UpdateConfigAs(ctx, caller, name, &config)
 		return err
 	})
 	if err != nil {
@@ -672,36 +753,36 @@ func RefreshCache(c *gin.Context) {
 			response.Error(c, 404, "容器不存在")
 			return
 		}
-		
+
 		if dbContainer.UserID != username.(string) {
 			response.Error(c, 403, "无权访问此容器")
 			return
 		}
-		
+
 		if err := cache.RefreshContainerCache(ctx, name); err != nil {
 			logger.Error("刷新容器 %s 缓存失败: %v", name, err)
 			response.Error(c, 500, "刷新失败: "+err.Error())
 			return
 		}
-		
+
 		logger.Info("容器 %s 缓存刷新成功", name)
 		response.Success(c, "缓存刷新成功")
 		return
 	}
 
 	logger.Info("用户 %s 开始刷新所有容器缓存", username)
-	
+
 	userContainerNames, err := service.ListContainersByUser(username.(string))
 	if err != nil {
 		logger.Error("获取用户容器列表失败: %v", err)
 		response.Error(c, 500, "获取容器列表失败: "+err.Error())
 		return
 	}
-	
+
 	total := len(userContainerNames)
 	success := 0
 	failed := 0
-	
+
 	for _, container := range userContainerNames {
 		if err := cache.RefreshContainerCache(ctx, container.Name); err != nil {
 			logger.Error("刷新容器 %s 缓存失败: %v", container.Name, err)
@@ -710,9 +791,9 @@ func RefreshCache(c *gin.Context) {
 			success++
 		}
 	}
-	
+
 	logger.Info("用户 %s 刷新容器缓存完成: 总数=%d, 成功=%d, 失败=%d", username, total, success, failed)
-	
+
 	response.Success(c, gin.H{
 		"total":   total,
 		"success": success,
@@ -729,13 +810,13 @@ func GetContainerCredential(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-	
+
 	container, err := containerService.Get(name)
 	if err != nil {
 		response.Error(c, 404, "容器不存在")
 		return
 	}
-	
+
 	if container.UserID != username.(string) {
 		response.Error(c, 403, "无权访问此容器")
 		return
@@ -765,13 +846,13 @@ func RegenerateContainerCredential(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-	
+
 	container, err := containerService.Get(name)
 	if err != nil {
 		response.Error(c, 404, "容器不存在")
 		return
 	}
-	
+
 	if container.UserID != username.(string) {
 		response.Error(c, 403, "无权访问此容器")
 		return
@@ -804,13 +885,13 @@ func GetContainerIP(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-	
+
 	var container models.Container
 	if err := db.DB.Where("name = ?", name).First(&container).Error; err != nil {
 		response.Error(c, 404, "容器不存在")
 		return
 	}
-	
+
 	if container.UserID != username.(string) {
 		response.Error(c, 403, "无权访问此容器")
 		return
@@ -935,7 +1016,7 @@ func ReleaseContainerIP(c *gin.Context) {
 
 	var settings models.IPPoolSettings
 	db.DB.First(&settings)
-	
+
 	if version == "v4" && !settings.AllowUserReleaseIPv4 {
 		response.Error(c, 403, "管理员未开放用户释放IPv4权限")
 		return
@@ -1003,13 +1084,13 @@ func ReleaseContainerIP(c *gin.Context) {
 func GetContainerDNS(c *gin.Context) {
 	name := c.Param("name")
 	username, _ := c.Get("username")
-	
+
 	var container models.Container
 	if err := db.DB.Where("name = ? AND user_id = ?", name, username).First(&container).Error; err != nil {
 		response.Error(c, 404, "容器不存在")
 		return
 	}
-	
+
 	ctx := context.Background()
 	lxcClient := service.NewContainerService().GetLXCClient()
 	dnsServers, err := lxcClient.GetContainerDNS(ctx, name)
@@ -1017,7 +1098,7 @@ func GetContainerDNS(c *gin.Context) {
 		response.Error(c, 500, err.Error())
 		return
 	}
-	
+
 	response.Success(c, gin.H{
 		"container": name,
 		"dns":       dnsServers,
@@ -1027,7 +1108,7 @@ func GetContainerDNS(c *gin.Context) {
 func SetContainerDNS(c *gin.Context) {
 	name := c.Param("name")
 	username, _ := c.Get("username")
-	
+
 	var container models.Container
 	if err := db.DB.Where("name = ? AND user_id = ?", name, username).First(&container).Error; err != nil {
 		response.Error(c, 404, "容器不存在")
@@ -1038,7 +1119,7 @@ func SetContainerDNS(c *gin.Context) {
 		response.Error(c, deny_code, deny_msg)
 		return
 	}
-	
+
 	var req struct {
 		DNS []string `json:"dns" binding:"required"`
 	}
@@ -1046,20 +1127,20 @@ func SetContainerDNS(c *gin.Context) {
 		response.Error(c, 400, "参数错误")
 		return
 	}
-	
-	if len(req.DNS) == 0 {
-		response.Error(c, 400, "DNS服务器列表不能为空")
+
+	if err := lxc.ValidateDNSServers(req.DNS); err != nil {
+		response.Error(c, 400, err.Error())
 		return
 	}
-	
+
 	ctx := context.Background()
 	lxcClient := service.NewContainerService().GetLXCClient()
-	
+
 	if err := lxcClient.SetContainerDNS(ctx, name, req.DNS); err != nil {
 		response.Error(c, 500, err.Error())
 		return
 	}
-	
+
 	logger.OK("用户 %s 设置容器 %s DNS成功: %v", username, name, req.DNS)
 	response.Success(c, gin.H{
 		"container": name,
@@ -1067,7 +1148,6 @@ func SetContainerDNS(c *gin.Context) {
 		"message":   "DNS设置成功",
 	})
 }
-
 
 func UpdateContainerRemark(c *gin.Context) {
 	name := c.Param("name")

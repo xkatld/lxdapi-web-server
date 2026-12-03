@@ -13,8 +13,9 @@ import (
 )
 
 type Client struct {
-	socket  string
-	timeout time.Duration
+	socket      string
+	timeout     time.Duration
+	run_command func(context.Context, string, ...string) (string, error)
 }
 
 func NewClient() *Client {
@@ -26,15 +27,16 @@ func NewClient() *Client {
 }
 
 func (c *Client) exec(ctx context.Context, args ...string) (string, error) {
-	return c.execWithStdin(ctx, "", args...)
+	return c.exec_input(ctx, "", args...)
 }
 
-func (c *Client) execWithStdin(ctx context.Context, stdin string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "lxc", args...)
-	var stdout, stderr bytes.Buffer
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
+func (c *Client) exec_input(ctx context.Context, input string, args ...string) (string, error) {
+	if c.run_command != nil {
+		return c.run_command(ctx, input, args...)
 	}
+	cmd := exec.CommandContext(ctx, "lxc", args...)
+	cmd.Stdin = strings.NewReader(input)
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -60,4 +62,3 @@ func (c *Client) execJSON(ctx context.Context, result interface{}, args ...strin
 	}
 	return json.Unmarshal([]byte(output), result)
 }
-

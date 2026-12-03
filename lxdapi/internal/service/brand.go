@@ -5,6 +5,7 @@ import (
 	"lxdapi/internal/core"
 	"lxdapi/internal/db"
 	"lxdapi/models"
+	"lxdapi/pkg/fileperm"
 	"lxdapi/pkg/logger"
 	tlsManager "lxdapi/pkg/tls"
 	"os"
@@ -45,47 +46,52 @@ func NewBrandService() *BrandService {
 
 func (s *BrandService) GetSettings() (*models.BrandSettings, error) {
 	var settings models.BrandSettings
-	
+
 	if err := db.DB.First(&settings).Error; err != nil {
 		settings = models.BrandSettings{
-			AdminSystemName:      "LXD API - 管理后台",
-			AdminSystemTitle:     "管理后台 - LXD容器管理系统",
-			AdminLoginTitle:      "管理员登录",
-			AdminBgImage:         "",
-			AdminBgOpacity:       75,
-			AdminContentOpacity:  85,
-			UserSystemName:       "LXD API - 用户中心",
-			UserSystemTitle:      "用户中心 - LXD容器管理系统",
-			UserLoginTitle:       "用户登录",
-			UserBgImage:          "",
-			UserBgOpacity:        75,
-			UserContentOpacity:   85,
-			ContainerSystemName:  "LXD API - 容器控制",
-			ContainerSystemTitle: "容器管理 - LXD容器管理系统",
-			ContainerLoginTitle:  "容器登录",
-			ContainerBgImage:     "",
-			ContainerBgOpacity:   75,
+			AdminSystemName:         "LXD API - 管理后台",
+			AdminSystemTitle:        "管理后台 - LXD容器管理系统",
+			AdminLoginTitle:         "管理员登录",
+			AdminBgImage:            "",
+			AdminBgOpacity:          75,
+			AdminContentOpacity:     85,
+			UserSystemName:          "LXD API - 用户中心",
+			UserSystemTitle:         "用户中心 - LXD容器管理系统",
+			UserLoginTitle:          "用户登录",
+			UserBgImage:             "",
+			UserBgOpacity:           75,
+			UserContentOpacity:      85,
+			ContainerSystemName:     "LXD API - 容器控制",
+			ContainerSystemTitle:    "容器管理 - LXD容器管理系统",
+			ContainerLoginTitle:     "容器登录",
+			ContainerBgImage:        "",
+			ContainerBgOpacity:      75,
 			ContainerContentOpacity: 85,
-			UserNotice:           "",
-			ContainerNotice:      "",
-			FaviconUrl:           "",
-			FooterText:           "LXD API 容器管理平台",
+			UserNotice:              "",
+			ContainerNotice:         "",
+			FaviconUrl:              "",
+			FooterText:              "LXD API 容器管理平台",
 		}
-		
+
 		if err := db.DB.Create(&settings).Error; err != nil {
 			logger.Error("创建默认品牌设置失败: %v", err)
 			return nil, err
 		}
 		logger.Info("已创建默认品牌设置")
 	}
-	
+
 	return &settings, nil
 }
 
 func (s *BrandService) UpdateSettings(settings *models.BrandSettings) error {
 	var existing models.BrandSettings
-	
+
 	if err := db.DB.First(&existing).Error; err != nil {
+		if settings.TLSCertContent != "" || settings.TLSKeyContent != "" {
+			if err := s.SaveTLSCertificates(settings.TLSCertContent, settings.TLSKeyContent); err != nil {
+				return err
+			}
+		}
 		if err := db.DB.Create(settings).Error; err != nil {
 			logger.Error("创建品牌设置失败: %v", err)
 			return err
@@ -93,7 +99,7 @@ func (s *BrandService) UpdateSettings(settings *models.BrandSettings) error {
 		logger.OK("品牌设置创建成功")
 		return nil
 	}
-	
+
 	existing.AdminSystemName = settings.AdminSystemName
 	existing.AdminSystemTitle = settings.AdminSystemTitle
 	existing.AdminLoginTitle = settings.AdminLoginTitle
@@ -219,35 +225,35 @@ func (s *BrandService) SaveTLSCertificates(certContent, keyContent string) error
 	}
 
 	cfg := core.GlobalConfig
-	if cfg == nil {
-		return nil
+	if cfg == nil || cfg.System.Server.TLS.CertFile == "" || cfg.System.Server.TLS.KeyFile == "" {
+		return fmt.Errorf("证书保存路径未配置")
 	}
-	
+
 	certFile := cfg.System.Server.TLS.CertFile
 	keyFile := cfg.System.Server.TLS.KeyFile
-	
+
 	certDir := filepath.Dir(certFile)
 	if err := os.MkdirAll(certDir, 0755); err != nil {
 		return err
 	}
-	
+
 	keyDir := filepath.Dir(keyFile)
 	if err := os.MkdirAll(keyDir, 0755); err != nil {
 		return err
 	}
-	
-	if err := os.WriteFile(certFile, []byte(certContent), 0644); err != nil {
+
+	if err := fileperm.WritePrivateFile(certFile, []byte(certContent)); err != nil {
 		return err
 	}
-	
-	if err := os.WriteFile(keyFile, []byte(keyContent), 0600); err != nil {
+
+	if err := fileperm.WritePrivateFile(keyFile, []byte(keyContent)); err != nil {
 		return err
 	}
 
 	if err := tlsManager.GlobalCertLoader.LoadFromFile(certFile, keyFile); err != nil {
 		return err
 	}
-	
+
 	return nil
 }
 

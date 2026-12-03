@@ -1,12 +1,15 @@
 package middleware
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"lxdapi/internal/core"
+	"lxdapi/internal/db"
 	"lxdapi/internal/service"
+	"lxdapi/models"
 	"lxdapi/pkg/auth"
 	"lxdapi/pkg/response"
 	"net/http"
@@ -153,12 +156,15 @@ func SystemAuth() gin.HandlerFunc {
 			return
 		}
 
-		expectedHash := ""
-		if core.GlobalConfig != nil {
-			expectedHash = core.GlobalConfig.System.Security.APIHash
+		cfg := core.GlobalConfig
+		provided := c.GetHeader("X-API-Hash")
+		valid := false
+		if cfg != nil && provided != "" && core.ValidSecret(cfg.System.Security.APIHash) {
+			expected_hash := sha256.Sum256([]byte(cfg.System.Security.APIHash))
+			provided_hash := sha256.Sum256([]byte(provided))
+			valid = subtle.ConstantTimeCompare(expected_hash[:], provided_hash[:]) == 1
 		}
-		apiHash := c.GetHeader("X-API-Hash")
-		if expectedHash == "" || apiHash == "" || subtle.ConstantTimeCompare([]byte(apiHash), []byte(expectedHash)) != 1 {
+		if !valid {
 			if locked, lockMins := systemAuthLimiter.recordFailure(clientIP); locked {
 				response.Error(c, 429, fmt.Sprintf("认证失败次数过多，已被锁定%d分钟", lockMins))
 			} else {
@@ -175,16 +181,11 @@ func SystemAuth() gin.HandlerFunc {
 
 func AdminAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		session := sessions.Default(c)
-		loggedIn := session.Get("admin_logged_in")
-		
-		if loggedIn == nil || loggedIn != true {
-			response.Error(c, 401, "未登录或登录已过期，请重新登录")
-			c.Abort()
+		username := admin_session_username(get_session(c))
+		if username == "" {
+			deny(c, 401, "未登录或登录已过期，请重新登录")
 			return
 		}
-		
-		username := session.Get("admin_username")
 		c.Set("auth_level", auth.LevelAdmin)
 		c.Set("admin_username", username)
 		c.Next()
@@ -193,69 +194,67 @@ func AdminAuth() gin.HandlerFunc {
 
 func AdminPageAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if token := c.Query("token"); token != "" {
-			accessToken, err := service.ConsumeAccessToken(token, "admin")
-			if err != nil {
-				c.Redirect(302, "/admin/login")
-				c.Abort()
+		if username := configured_admin_username(); username != "" {
+			session := get_session(c)
+			if provided := c.Query("token"); provided != "" {
+				token := page_token(provided, "admin")
+				if token != nil && token.Target == username && session != nil {
+					session.Options(secureSessionOptions(86400))
+					session.Set("admin_logged_in", true)
+					session.Set("admin_username", username)
+					if session.Save() == nil {
+						destination := *c.Request.URL
+						query := destination.Query()
+						query.Del("token")
+						destination.RawQuery = query.Encode()
+						c.Header("Referrer-Policy", "no-referrer")
+						redirect_to_login(c, destination.RequestURI())
+						return
+					}
+				}
+			} else if admin_session_username(session) != "" {
+				c.Next()
 				return
 			}
-			session := sessions.Default(c)
-			session.Options(secureSessionOptions(86400))
-			session.Set("admin_logged_in", true)
-			session.Set("admin_username", accessToken.Target)
-			if err := session.Save(); err != nil {
-				c.Redirect(302, "/admin/login")
-				c.Abort()
-				return
-			}
-			c.Redirect(302, c.Request.URL.Path)
-			c.Abort()
-			return
 		}
-		
-		session := sessions.Default(c)
-		loggedIn := session.Get("admin_logged_in")
-		
-		if loggedIn == nil || loggedIn != true {
-			c.Redirect(302, "/admin/login")
-			c.Abort()
-			return
-		}
-		
-		c.Next()
+		redirect_to_login(c, "/admin/login")
 	}
+}
+
+func IssueAdminAccessToken(c *gin.Context) {
+	username := configured_admin_username()
+	if username == "" || db.DB == nil {
+		response.Error(c, 500, "管理员令牌不可用")
+		return
+	}
+	token, err := service.CreateAccessToken("admin", username, 30*time.Minute)
+	if err != nil {
+		response.Error(c, 500, "生成令牌失败")
+		return
+	}
+	response.Success(c, gin.H{
+		"token":      token.Token,
+		"jump_url":   "/admin/dashboard?token=" + token.Token,
+		"expires_at": token.ExpiresAt,
+	})
 }
 
 func UserAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		session := sessions.Default(c)
-		loggedIn := session.Get("user_logged_in")
-		
-		if loggedIn == nil || loggedIn != true {
-			response.Error(c, 401, "未登录或登录已过期，请重新登录")
-			c.Abort()
+		session := get_session(c)
+		username := session_username(session, "user_logged_in", "user_username")
+		if username == "" {
+			deny(c, 401, "未登录或登录已过期，请重新登录")
 			return
 		}
-		
-		username := session.Get("user_username")
-		if username == nil {
-			response.Error(c, 401, "会话无效，请重新登录")
-			c.Abort()
+		user := active_user(username)
+		if user == nil {
+			clear_session(session)
+			deny(c, 403, "账户不可用")
 			return
 		}
-		
-		user, err := service.GetUserByUsername(username.(string))
-		if err != nil || user.Status == "disabled" {
-			session.Clear()
-			session.Save()
-			response.Error(c, 403, "账户已被禁用")
-			c.Abort()
-			return
-		}
-		
 		c.Set("auth_level", auth.LevelUser)
-		c.Set("username", username.(string))
+		c.Set("username", user.Username)
 		c.Next()
 	}
 }
@@ -271,18 +270,13 @@ func UserBasicAuth() gin.HandlerFunc {
 
 		username := c.GetHeader("X-User-Username")
 		password := c.GetHeader("X-User-Password")
-		
-		if username == "" || password == "" {
-			response.Error(c, 401, "缺少用户认证信息")
-			c.Abort()
+		if username == "" || password == "" || db.DB == nil {
+			deny(c, 401, "缺少用户认证信息")
 			return
 		}
-		
 		user, err := service.GetUserByUsernameAndAPIKey(username, password)
-		if err != nil {
-			if err.Error() == "账户已被禁用，请联系管理员" {
-				response.Error(c, 403, "账户已被禁用，请联系管理员")
-			} else if locked, lockMins := userBasicAuthLimiter.recordFailure(clientIP); locked {
+		if err != nil || user == nil || user.Status != "active" {
+			if locked, lockMins := userBasicAuthLimiter.recordFailure(clientIP); locked {
 				response.Error(c, 429, fmt.Sprintf("认证失败次数过多，已被锁定%d分钟", lockMins))
 			} else {
 				response.Error(c, 401, "用户认证失败")
@@ -290,7 +284,7 @@ func UserBasicAuth() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		
+
 		userBasicAuthLimiter.reset(clientIP)
 		c.Set("auth_level", auth.LevelUser)
 		c.Set("username", user.Username)
@@ -310,56 +304,35 @@ func UserAuthOrBasic() gin.HandlerFunc {
 
 func UserPageAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if token := c.Query("token"); token != "" {
-			accessToken, err := service.ConsumeAccessToken(token, "user")
-			if err != nil {
-				c.Redirect(302, "/user/login")
-				c.Abort()
-				return
+		if provided := c.Query("token"); provided != "" {
+			token := page_token(provided, "user")
+			if token != nil {
+				if user, session := active_user(token.Target), get_session(c); user != nil && session != nil {
+					session.Options(secureSessionOptions(86400))
+					session.Set("user_logged_in", true)
+					session.Set("user_username", user.Username)
+					session.Set("user_id", user.ID)
+					if session.Save() == nil {
+						c.Header("Referrer-Policy", "no-referrer")
+						redirect_to_login(c, "/user/containers")
+						return
+					}
+				}
 			}
-			user, err := service.GetUserByUsername(accessToken.Target)
-			if err != nil || user.Status == "disabled" {
-				c.Redirect(302, "/user/login?error=disabled")
-				c.Abort()
-				return
-			}
-			session := sessions.Default(c)
-			session.Options(secureSessionOptions(86400))
-			session.Set("user_logged_in", true)
-			session.Set("user_username", user.Username)
-			session.Set("user_id", user.ID)
-			if err := session.Save(); err != nil {
-				c.Redirect(302, "/user/login")
-				c.Abort()
-				return
-			}
-			c.Redirect(302, "/user/containers")
-			c.Abort()
+			redirect_to_login(c, "/user/login")
 			return
 		}
-		
-		session := sessions.Default(c)
-		loggedIn := session.Get("user_logged_in")
-		
-		if loggedIn == nil || loggedIn != true {
-			c.Redirect(302, "/user/login")
-			c.Abort()
-			return
-		}
-		
-		username := session.Get("user_username")
-		if username != nil {
-			user, err := service.GetUserByUsername(username.(string))
-			if err != nil || user.Status == "disabled" {
-				session.Clear()
-				session.Save()
-				c.Redirect(302, "/user/login?error=disabled")
-				c.Abort()
+		session := get_session(c)
+		if username := session_username(session, "user_logged_in", "user_username"); username != "" {
+			if active_user(username) != nil {
+				c.Next()
 				return
 			}
+			clear_session(session)
+			redirect_to_login(c, "/user/login?error=disabled")
+			return
 		}
-		
-		c.Next()
+		redirect_to_login(c, "/user/login")
 	}
 }
 
@@ -372,15 +345,13 @@ func ContainerAuth() gin.HandlerFunc {
 			return
 		}
 
-		containerHash := c.GetHeader("X-Container-Hash")
-		if containerHash == "" {
-			response.Error(c, 401, "缺少容器凭证")
-			c.Abort()
+		hash := c.GetHeader("X-Container-Hash")
+		if hash == "" || db.DB == nil {
+			deny(c, 401, "缺少有效的容器凭证")
 			return
 		}
-		
-		cred, err := service.GetContainerByHash(containerHash)
-		if err != nil {
+		cred, err := service.GetContainerByHash(hash)
+		if err != nil || cred == nil || cred.ContainerName == "" {
 			if locked, lockMins := containerAuthLimiter.recordFailure(clientIP); locked {
 				response.Error(c, 429, fmt.Sprintf("认证失败次数过多，已被锁定%d分钟", lockMins))
 			} else {
@@ -389,7 +360,11 @@ func ContainerAuth() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		
+		var container models.Container
+		if err := db.DB.Where("name = ?", cred.ContainerName).First(&container).Error; err != nil || active_user(container.UserID) == nil {
+			deny(c, 403, "容器所属账户不可用")
+			return
+		}
 		containerAuthLimiter.reset(clientIP)
 		c.Set("auth_level", auth.LevelContainer)
 		c.Set("container_name", cred.ContainerName)
@@ -397,3 +372,68 @@ func ContainerAuth() gin.HandlerFunc {
 	}
 }
 
+func get_session(c *gin.Context) sessions.Session {
+	value, _ := c.Get(sessions.DefaultKey)
+	session, _ := value.(sessions.Session)
+	return session
+}
+
+func session_username(session sessions.Session, login_key, username_key string) string {
+	if session == nil || session.Get(login_key) != true {
+		return ""
+	}
+	username, _ := session.Get(username_key).(string)
+	return username
+}
+
+func configured_admin_username() string {
+	if cfg := core.GlobalConfig; cfg != nil && cfg.Admin.Enabled {
+		return cfg.Admin.Username
+	}
+	return ""
+}
+
+func admin_session_username(session sessions.Session) string {
+	username := session_username(session, "admin_logged_in", "admin_username")
+	if username != configured_admin_username() {
+		return ""
+	}
+	return username
+}
+
+func active_user(username string) *models.User {
+	if username == "" || db.DB == nil {
+		return nil
+	}
+	user, err := service.GetUserByUsername(username)
+	if err != nil || user.Status != "active" {
+		return nil
+	}
+	return user
+}
+
+func page_token(provided, token_type string) *models.AccessToken {
+	if db.DB == nil {
+		return nil
+	}
+	token, err := service.ConsumeAccessToken(provided, token_type)
+	if err != nil || token.Type != token_type {
+		return nil
+	}
+	return token
+}
+
+func clear_session(session sessions.Session) {
+	session.Clear()
+	_ = session.Save()
+}
+
+func deny(c *gin.Context, code int, message string) {
+	response.Error(c, code, message)
+	c.Abort()
+}
+
+func redirect_to_login(c *gin.Context, destination string) {
+	c.Redirect(http.StatusFound, destination)
+	c.Abort()
+}

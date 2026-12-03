@@ -26,7 +26,6 @@ func isAdminAuthLevel(c *gin.Context) bool {
 	return ok && authLevel == auth.LevelAdmin
 }
 
-// CreateContainer 创建容器
 func CreateContainer(c *gin.Context) {
 	var req models.CreateContainerRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -50,14 +49,9 @@ func CreateContainer(c *gin.Context) {
 		return
 	}
 
-	isAdmin := isAdminAuthLevel(c)
-	if !isAdmin && (req.Privileged || req.AllowNesting) {
-		response.Error(c, 403, "系统接口禁止开启特权或嵌套容器")
+	if !isAdminAuthLevel(c) && req.Privileged {
+		response.Error(c, 403, "系统接口禁止开启特权容器")
 		return
-	}
-	if !isAdmin {
-		req.Privileged = false
-		req.AllowNesting = false
 	}
 
 	params := map[string]interface{}{
@@ -78,6 +72,7 @@ func CreateContainer(c *gin.Context) {
 		"ipv6_pool_limit":     req.IPv6PoolLimit,
 		"ipv6_mapping_limit":  req.IPv6MappingLimit,
 		"reverse_proxy_limit": req.ReverseProxyLimit,
+		"remark":              req.Remark,
 		"password":            req.Password,
 		"cpu_allowance":       req.CPUAllowance,
 		"io_read":             req.IORead,
@@ -85,8 +80,9 @@ func CreateContainer(c *gin.Context) {
 		"processes_limit":     req.ProcessesLimit,
 	}
 
-	task, err := executor.CreateTask(req.Name, "create", req.Username, params, func(ctx context.Context) error {
-		return containerService.Create(ctx, &req)
+	caller := service.ContainerCaller{Role: "system"}
+	task, err := service.QueueContainerTask(req.Name, "create", req.Username, caller, params, func(ctx context.Context) error {
+		return containerService.CreateAs(ctx, caller, &req)
 	})
 
 	if err != nil {
@@ -101,7 +97,6 @@ func CreateContainer(c *gin.Context) {
 	})
 }
 
-// ListContainers 获取容器列表
 func ListContainers(c *gin.Context) {
 	containers, err := containerService.List("")
 	if err != nil {
@@ -112,7 +107,6 @@ func ListContainers(c *gin.Context) {
 	response.Success(c, containers)
 }
 
-// GetContainer 获取容器详情（包含状态）
 func GetContainer(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -135,7 +129,6 @@ func GetContainer(c *gin.Context) {
 	})
 }
 
-// DeleteContainer 删除容器
 func DeleteContainer(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -172,7 +165,6 @@ func DeleteContainer(c *gin.Context) {
 	})
 }
 
-// ContainerAction 容器操作统一接口
 func ContainerAction(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -252,23 +244,20 @@ func ContainerAction(c *gin.Context) {
 		}
 		c.ShouldBindJSON(&req)
 
-		finalImage := req.Image
-		if finalImage == "" {
-			finalImage = container.Image
-		}
+		caller := service.ContainerCaller{Role: "system"}
 
 		params := map[string]interface{}{
 			"container_name": name,
 			"original_image": container.Image,
-			"new_image":      finalImage,
+			"new_image":      req.Image,
 			"password_set":   req.Password != "",
 			"user_id":        userID,
-			"image":          finalImage,
+			"image":          req.Image,
 			"password":       req.Password,
 		}
 
-		task, err := executor.CreateTask(name, "reinstall", userID, params, func(ctx context.Context) error {
-			return containerService.Reinstall(ctx, name, req.Image, req.Password)
+		task, err := service.QueueContainerTask(name, "reinstall", userID, caller, params, func(ctx context.Context) error {
+			return containerService.ReinstallAs(ctx, caller, name, req.Image, req.Password)
 		})
 		if err != nil {
 			response.Error(c, 500, "创建任务失败: "+err.Error())
@@ -302,7 +291,6 @@ func ContainerAction(c *gin.Context) {
 	}
 }
 
-// UpdateContainerConfig 更新容器配置
 func UpdateContainerConfig(c *gin.Context) {
 	name := c.Param("name")
 	if name == "" {
@@ -341,8 +329,8 @@ func UpdateContainerConfig(c *gin.Context) {
 		return
 	}
 
-	if !isAdminAuthLevel(c) && (req.Privileged != nil || req.AllowNesting != nil) {
-		response.Error(c, 403, "系统接口禁止修改特权或嵌套容器配置")
+	if !isAdminAuthLevel(c) && req.Privileged != nil && *req.Privileged {
+		response.Error(c, 403, "系统接口禁止开启特权容器")
 		return
 	}
 
@@ -352,8 +340,9 @@ func UpdateContainerConfig(c *gin.Context) {
 		"config":         req,
 	}
 
-	task, err := executor.CreateTask(name, "update_config", container.UserID, params, func(ctx context.Context) error {
-		_, err := containerService.UpdateConfig(ctx, name, &req)
+	caller := service.ContainerCaller{Role: "system"}
+	task, err := service.QueueContainerTask(name, "update_config", container.UserID, caller, params, func(ctx context.Context) error {
+		_, err := containerService.UpdateConfigAs(ctx, caller, name, &req)
 		return err
 	})
 	if err != nil {

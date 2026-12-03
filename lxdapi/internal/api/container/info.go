@@ -2,9 +2,12 @@ package container
 
 import (
 	"context"
+	"errors"
 	"github.com/gin-gonic/gin"
+	"io"
 	"lxdapi/internal/db"
 	"lxdapi/internal/executor"
+	"lxdapi/internal/lxc"
 	"lxdapi/internal/service"
 	"lxdapi/models"
 	"lxdapi/pkg/logger"
@@ -49,19 +52,19 @@ func GetInfo(c *gin.Context) {
 }
 
 func GetTemplateList(c *gin.Context) {
-	svc := service.NewTemplateService()
-
-	templates, err := svc.List()
-	if err != nil {
-		logger.Error("获取模板列表失败: %v", err)
-		response.Error(c, 500, "获取模板列表失败: "+err.Error())
+	name, _ := c.Get("container_name")
+	container_name, _ := name.(string)
+	var container models.Container
+	if container_name == "" || db.DB.Where("name = ?", container_name).First(&container).Error != nil || container.Name != container_name {
+		response.Error(c, 404, "容器不存在")
 		return
 	}
-
-	response.Success(c, gin.H{
-		"templates": templates,
-		"count":     len(templates),
-	})
+	allowed, err := service.ListContainerTemplates(container.UserID)
+	if err != nil {
+		response.Error(c, 500, "获取模板列表失败")
+		return
+	}
+	response.Success(c, gin.H{"templates": allowed, "count": len(allowed)})
 }
 
 func Action(c *gin.Context) {
@@ -126,26 +129,37 @@ func Action(c *gin.Context) {
 			Image    string `json:"image"`
 			Password string `json:"password"`
 		}
-		c.ShouldBindJSON(&req)
-
-		finalImage, code, msg := service.ResolveReinstallTemplateAccess(req.Image, dbContainer.Image, userID)
-		if code != 0 {
-			response.Error(c, code, msg)
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			response.Error(c, 400, "重装参数错误")
 			return
 		}
+
+		if req.Image != "" {
+			image, err := service.ResolveUserTemplate(userID, req.Image)
+			if err != nil {
+				if errors.Is(err, service.ErrTemplateForbidden) {
+					response.Error(c, 403, err.Error())
+				} else {
+					response.Error(c, 500, "校验模板权限失败")
+				}
+				return
+			}
+			req.Image = image
+		}
+		caller := service.ContainerCaller{Role: "container", Username: userID, ContainerName: name}
 
 		params := map[string]interface{}{
 			"container_name": name,
 			"original_image": dbContainer.Image,
-			"new_image":      finalImage,
+			"new_image":      req.Image,
 			"password_set":   req.Password != "",
 			"user_id":        userID,
-			"image":          finalImage,
+			"image":          req.Image,
 			"password":       req.Password,
 		}
 
-		task, err := executor.CreateTask(name, "reinstall", userID, params, func(ctx context.Context) error {
-			return containerService.Reinstall(ctx, name, finalImage, req.Password)
+		task, err := service.QueueContainerTask(name, "reinstall", userID, caller, params, func(ctx context.Context) error {
+			return containerService.ReinstallAs(ctx, caller, name, req.Image, req.Password)
 		})
 		if err != nil {
 			response.Error(c, 500, "创建任务失败: "+err.Error())
@@ -289,7 +303,7 @@ func ReleaseIP(c *gin.Context) {
 
 	var settings models.IPPoolSettings
 	db.DB.First(&settings)
-	
+
 	if version == "v4" && !settings.AllowContainerReleaseIPv4 {
 		response.Error(c, 403, "管理员未开放容器释放IPv4权限")
 		return
@@ -344,7 +358,7 @@ func ReleaseIP(c *gin.Context) {
 func GetDNS(c *gin.Context) {
 	name, _ := c.Get("container_name")
 	containerName := name.(string)
-	
+
 	ctx := context.Background()
 	lxcClient := service.NewContainerService().GetLXCClient()
 	dnsServers, err := lxcClient.GetContainerDNS(ctx, containerName)
@@ -352,7 +366,7 @@ func GetDNS(c *gin.Context) {
 		response.Error(c, 500, err.Error())
 		return
 	}
-	
+
 	response.Success(c, gin.H{
 		"container": containerName,
 		"dns":       dnsServers,
@@ -363,11 +377,6 @@ func SetDNS(c *gin.Context) {
 	name, _ := c.Get("container_name")
 	containerName := name.(string)
 
-	if deny_code, deny_msg := service.CheckContainerOperationByName(containerName, false, "set_dns"); deny_code != 0 {
-		response.Error(c, deny_code, deny_msg)
-		return
-	}
-	
 	var req struct {
 		DNS []string `json:"dns" binding:"required"`
 	}
@@ -375,20 +384,25 @@ func SetDNS(c *gin.Context) {
 		response.Error(c, 400, "参数错误")
 		return
 	}
-	
-	if len(req.DNS) == 0 {
-		response.Error(c, 400, "DNS服务器列表不能为空")
+
+	if err := lxc.ValidateDNSServers(req.DNS); err != nil {
+		response.Error(c, 400, err.Error())
 		return
 	}
-	
+
+	if deny_code, deny_msg := service.CheckContainerOperationByName(containerName, false, "set_dns"); deny_code != 0 {
+		response.Error(c, deny_code, deny_msg)
+		return
+	}
+
 	ctx := context.Background()
 	lxcClient := service.NewContainerService().GetLXCClient()
-	
+
 	if err := lxcClient.SetContainerDNS(ctx, containerName, req.DNS); err != nil {
 		response.Error(c, 500, err.Error())
 		return
 	}
-	
+
 	logger.OK("容器 %s DNS设置成功: %v", containerName, req.DNS)
 	response.Success(c, gin.H{
 		"container": containerName,

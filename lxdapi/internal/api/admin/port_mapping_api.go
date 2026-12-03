@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"lxdapi/internal/db"
@@ -13,7 +15,6 @@ import (
 	"lxdapi/pkg/response"
 )
 
-// ListPortMappings 获取端口映射列表（统一接口）
 func ListPortMappings(c *gin.Context) {
 	version := c.DefaultQuery("version", "all")
 	containerName := c.Query("container")
@@ -51,7 +52,6 @@ func ListPortMappings(c *gin.Context) {
 	response.Success(c, result)
 }
 
-// AllocatePortMapping 分配端口映射（统一接口）
 func AllocatePortMapping(c *gin.Context) {
 	version := c.Query("version")
 	if version != "v4" && version != "v6" {
@@ -112,7 +112,6 @@ func AllocatePortMapping(c *gin.Context) {
 	ctx := context.Background()
 	pmService := service.NewPortMappingService()
 
-	// 如果公网端口为0，随机分配
 	if req.PublicPort == 0 {
 		var err error
 		if version == "v4" {
@@ -268,7 +267,6 @@ func AllocatePortMapping(c *gin.Context) {
 	}
 }
 
-// ReleasePortMapping 释放端口映射（统一接口）
 func ReleasePortMapping(c *gin.Context) {
 	version := c.Query("version")
 	if version != "v4" && version != "v6" {
@@ -397,7 +395,6 @@ func ReleasePortMapping(c *gin.Context) {
 	response.Error(c, 400, "请提供id、ids或container_name+public_port")
 }
 
-// GetNATConfig 获取NAT配置（统一接口）
 func GetNATConfig(c *gin.Context) {
 	version := c.Query("version")
 	if version != "v4" && version != "v6" {
@@ -422,7 +419,6 @@ func GetNATConfig(c *gin.Context) {
 	}
 }
 
-// SaveNATConfig 保存NAT配置（统一接口）
 func SaveNATConfig(c *gin.Context) {
 	version := c.Query("version")
 	if version != "v4" && version != "v6" {
@@ -448,8 +444,10 @@ func SaveNATConfig(c *gin.Context) {
 			response.Error(c, 400, "NAT IP地址格式无效")
 			return
 		}
-		if config.DisplayIP != "" && !isValidIPByVersion(config.DisplayIP, version) {
-			response.Error(c, 400, "NAT展示IP地址格式无效")
+		if utf8.RuneCountInString(config.DisplayIP) > 200 || strings.ContainsFunc(config.DisplayIP, func(char rune) bool {
+			return unicode.IsSpace(char) || unicode.IsControl(char)
+		}) {
+			response.Error(c, 400, "NAT展示地址不能超过200个字符或包含空白及控制字符")
 			return
 		}
 		if !isValidInterfaceName(config.Interface) {

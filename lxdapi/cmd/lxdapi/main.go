@@ -4,14 +4,13 @@ import (
 	"context"
 	cryptotls "crypto/tls"
 	"embed"
-	"encoding/json"
 	"fmt"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"html/template"
 	"io/fs"
-	"net/http"
+	"log"
 	"lxdapi/handlers"
 	"lxdapi/internal/api/admin"
 	"lxdapi/internal/api/console"
@@ -19,6 +18,7 @@ import (
 	"lxdapi/internal/api/public"
 	"lxdapi/internal/api/system"
 	"lxdapi/internal/api/user"
+	"lxdapi/internal/cache"
 	"lxdapi/internal/core"
 	"lxdapi/internal/db"
 	"lxdapi/internal/executor"
@@ -37,7 +37,7 @@ import (
 	"lxdapi/plugins/acme"
 	"lxdapi/plugins/nginx"
 	"lxdapi/plugins/opengfw"
-	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -61,13 +61,12 @@ func main() {
 	logger.Info("配置加载成功")
 
 	if err := db.Init(); err != nil {
-		logger.Error("数据库初始化失败: %v", err)
-		return
+		log.Fatalf("数据库初始化失败: %v", err)
 	}
 	logger.OK("数据库连接成功")
 
 	logger.Info("正在初始化网络组件...")
-	
+
 	if err := ipv4.InitManager(); err != nil {
 		logger.Error("IPv4管理器初始化失败: %v", err)
 	}
@@ -75,16 +74,14 @@ func main() {
 	if err := ipv6.InitManager(); err != nil {
 		logger.Error("IPv6管理器初始化失败: %v", err)
 	}
-	
+
 	var portMappingV4Count int64
 	db.DB.Model(&models.PortMappingV4{}).Count(&portMappingV4Count)
 	logger.OK("IPv4端口映射: %d条规则", portMappingV4Count)
-	
+
 	var portMappingV6Count int64
 	db.DB.Model(&models.PortMappingV6{}).Count(&portMappingV6Count)
 	logger.OK("IPv6端口映射: %d条规则", portMappingV6Count)
-	
-
 
 	if err := traffic.InitMonitor(); err != nil {
 		logger.Error("流量监控器初始化失败: %v", err)
@@ -94,12 +91,11 @@ func main() {
 
 	pluginManager := plugin.InitManager()
 	logger.OK("插件管理器初始化成功")
-	
-	opengfwPlugin := opengfw.NewOpenGFWPlugin()
-	if err := pluginManager.Register(opengfwPlugin); err != nil {
-		logger.Error("注册 OpenGFW 插件失败: %v", err)
-	} else {
-		logger.OK("OpenGFW 插件注册成功")
+
+	if cfg.Plugins.OpenGFW == nil || cfg.Plugins.OpenGFW.Enabled {
+		if err := pluginManager.Register(opengfw.NewOpenGFWPlugin()); err != nil {
+			logger.Error("注册 OpenGFW 插件失败: %v", err)
+		}
 	}
 
 	if cfg.Plugins.Nginx.Enabled {
@@ -133,7 +129,6 @@ func main() {
 		logger.Info("ACME 插件已禁用，跳过注册")
 	}
 
-		
 	if err := pluginManager.StartAll(); err != nil {
 		logger.Error("插件启动失败: %v", err)
 	} else {
@@ -151,93 +146,10 @@ func main() {
 	container.InitContainerService(containerService)
 	admin.InitBrandService()
 
-	executor.RegisterTaskExecutor("create", func(ctx context.Context, name string, paramsJSON string) error {
-		var params map[string]interface{}
-		if paramsJSON != "" {
-			if err := json.Unmarshal([]byte(paramsJSON), &params); err != nil {
-				return fmt.Errorf("解析创建参数失败: %v", err)
-			}
-		}
-		
-		getString := func(key string) string {
-			if v, ok := params[key]; ok {
-				if s, ok := v.(string); ok {
-					return s
-				}
-			}
-			return ""
-		}
-		getInt := func(key string) int {
-			if v, ok := params[key]; ok {
-				if f, ok := v.(float64); ok {
-					return int(f)
-				}
-			}
-			return 0
-		}
-		getBool := func(key string) bool {
-			if v, ok := params[key]; ok {
-				if b, ok := v.(bool); ok {
-					return b
-				}
-			}
-			return false
-		}
-		
-		req := &models.CreateContainerRequest{
-			Name:              getString("name"),
-			Image:             getString("image"),
-			Password:          getString("password"),
-			CPU:               getInt("cpu"),
-			Memory:            getInt("memory"),
-			Disk:              getInt("disk"),
-			Ingress:           getInt("ingress"),
-			Egress:            getInt("egress"),
-			TrafficLimit:      getInt("traffic_limit"),
-			AllowNesting:      getBool("allow_nesting"),
-			MemorySwap:        getBool("memory_swap"),
-			Privileged:        getBool("privileged"),
-			Username:          getString("username"),
-			IPv4PoolLimit:     getInt("ipv4_pool_limit"),
-			IPv4MappingLimit:  getInt("ipv4_mapping_limit"),
-			IPv6PoolLimit:     getInt("ipv6_pool_limit"),
-			IPv6MappingLimit:  getInt("ipv6_mapping_limit"),
-			ReverseProxyLimit: getInt("reverse_proxy_limit"),
-			CPUAllowance:      getInt("cpu_allowance"),
-			IORead:            getInt("io_read"),
-			IOWrite:           getInt("io_write"),
-			ProcessesLimit:    getInt("processes_limit"),
-		}
-		
-		return containerService.Create(ctx, req)
-	})
-	executor.RegisterTaskExecutor("start", func(ctx context.Context, name string, paramsJSON string) error {
-		return containerService.Start(ctx, name)
-	})
-	executor.RegisterTaskExecutor("stop", func(ctx context.Context, name string, paramsJSON string) error {
-		return containerService.Stop(ctx, name)
-	})
-	executor.RegisterTaskExecutor("restart", func(ctx context.Context, name string, paramsJSON string) error {
-		return containerService.Restart(ctx, name)
-	})
-	executor.RegisterTaskExecutor("delete", func(ctx context.Context, name string, paramsJSON string) error {
-		return containerService.Delete(ctx, name)
-	})
-	executor.RegisterTaskExecutor("reinstall", func(ctx context.Context, name string, paramsJSON string) error {
-		var params map[string]interface{}
-		image := ""
-		password := ""
-		if paramsJSON != "" {
-			if err := json.Unmarshal([]byte(paramsJSON), &params); err == nil {
-				if v, ok := params["image"].(string); ok {
-					image = v
-				}
-				if v, ok := params["password"].(string); ok {
-					password = v
-				}
-			}
-		}
-		return containerService.Reinstall(ctx, name, image, password)
+	containerService.RegisterTaskExecutors()
+	executor.RegisterTaskExecutor("refresh_cache", func(ctx context.Context, _ string, _ string) error {
+		_, _, err := cache.RefreshAllContainersCache(ctx)
+		return err
 	})
 
 	executor.ClearPendingTasks()
@@ -278,7 +190,7 @@ func main() {
 	r.Use(middleware.BrandMiddleware())
 
 	tmpl := template.New("").Funcs(template.FuncMap{})
-	
+
 	templatesFS, err := fs.Sub(embeddedFiles, "templates")
 	if err != nil {
 		logger.Error("加载嵌入式模板失败: %v", err)
@@ -288,7 +200,7 @@ func main() {
 			"templates/user/*.html",
 			"templates/container/*.html",
 		}
-		
+
 		for _, pattern := range patterns {
 			files, err := filepath.Glob(pattern)
 			if err != nil {
@@ -313,13 +225,13 @@ func main() {
 			if err != nil || d.IsDir() || filepath.Ext(path) != ".html" {
 				return nil
 			}
-			
+
 			content, err := fs.ReadFile(templatesFS, path)
 			if err != nil {
 				logger.Error("读取嵌入式模板失败 %s: %v", path, err)
 				return nil
 			}
-			
+
 			name := filepath.ToSlash(path)
 			_, err = tmpl.New(name).Parse(string(content))
 			if err != nil {
@@ -328,10 +240,10 @@ func main() {
 			return nil
 		})
 	}
-	
+
 	r.SetHTMLTemplate(tmpl)
 	logger.OK("模板加载完成")
-	
+
 	r.NoRoute(func(c *gin.Context) {
 		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
 			response.Error(c, http.StatusNotFound, "接口不存在")
@@ -348,7 +260,7 @@ func main() {
 			"author":      "xkatld",
 			"project":     "https://github.com/xkatld/lxdapi-web-server",
 			"description": "主流财务系统对接支持，提供完整的Web管理界面与RESTful API",
-			"version":     "v2.1.5",
+			"version":     sysInfo.Version,
 			"name":        sysInfo.Name,
 			"arch":        sysInfo.Arch,
 		})
@@ -363,11 +275,13 @@ func main() {
 	r.GET("/ws/console", console.HandleWebSocket)
 	r.GET("/container/dashboard/lite", handlers.ContainerDashboardLite)
 	r.GET("/container/dashboard/base", handlers.ContainerDashboardBase)
-	
+
 	r.GET("/admin/login", handlers.AdminLogin)
-	r.GET("/api/admin/captcha", admin.GetCaptcha)
-	r.POST("/api/admin/login", admin.Login)
-	
+	if cfg.Admin.Enabled {
+		r.GET("/api/admin/captcha", admin.GetCaptcha)
+		r.POST("/api/admin/login", admin.Login)
+	}
+
 	adminPages := r.Group("/admin")
 	adminPages.Use(middleware.AdminPageAuth())
 	{
@@ -383,20 +297,24 @@ func main() {
 		adminPages.GET("/port-mapping/v6", handlers.AdminPortMappingV6)
 		adminPages.GET("/templates", handlers.AdminTemplates)
 		adminPages.GET("/brand-settings", handlers.AdminBrandSettings)
-		adminPages.GET("/firewall", handlers.AdminFirewall)
-		adminPages.GET("/nginx", handlers.AdminNginx)
+		if _, enabled := pluginManager.GetPlugin("opengfw"); enabled {
+			adminPages.GET("/firewall", handlers.AdminFirewall)
+		}
+		if _, enabled := pluginManager.GetPlugin("nginx"); enabled {
+			adminPages.GET("/nginx", handlers.AdminNginx)
+		}
 		adminPages.GET("/storage-pools", handlers.AdminStoragePools)
 	}
-	
+
 	r.POST("/api/admin/logout", admin.Logout)
 	r.GET("/admin/logout", handlers.AdminLogout)
-	
+
 	r.GET("/api/user/captcha", user.GetCaptcha)
 	r.POST("/api/user/login", user.Login)
 	r.POST("/api/user/logout", user.Logout)
 
 	r.GET("/user/login", handlers.UserLogin)
-	
+
 	userPages := r.Group("/user")
 	userPages.Use(middleware.UserPageAuth())
 	{
@@ -435,7 +353,9 @@ func main() {
 		systemAPI.GET("/containers/:name/credential", system.GetContainerCredential)
 		systemAPI.POST("/containers/:name/credential/regenerate", system.RegenerateContainerCredential)
 		systemAPI.POST("/console/create-token", console.CreateToken)
-		systemAPI.GET("/admin/access-token", system.GetAdminAccessToken)
+		if cfg.Admin.Enabled {
+			systemAPI.GET("/admin/access-token", middleware.IssueAdminAccessToken)
+		}
 		systemAPI.GET("/users/:username/access-token", system.GetUserAccessToken)
 	}
 
@@ -538,10 +458,10 @@ func main() {
 
 	r.GET("/api/public/brand-settings", public.GetBrandSettings)
 	r.GET("/api/public/ip-pool-settings", admin.GetIPPoolSettingsPublic)
-	
+
 	r.GET("/api/container/captcha", container.GetCaptcha)
 	r.POST("/api/container/verify", container.VerifyAccess)
-	
+
 	containerAPI := r.Group("/api/container")
 	containerAPI.Use(middleware.ContainerAuth())
 	{
@@ -560,7 +480,7 @@ func main() {
 	}
 
 	addr := fmt.Sprintf("%s:%d", cfg.System.Server.Host, cfg.System.Server.Port)
-	
+
 	if cfg.System.Server.TLS.Enabled {
 		startWithTLS(r, addr, cfg, acmePlugin)
 	} else {
@@ -680,12 +600,12 @@ func generateSelfSignedCert(certMgr *tlsManager.CertificateManager) {
 			ServerDomains: []string{"localhost"},
 			ValidityDays:  3650,
 		}
-		
+
 		if err := certMgr.GenerateSelfSignedCert(opts); err != nil {
 			logger.Error("生成自签名证书失败: %v", err)
 			log.Fatalf("生成自签名证书失败: %v", err)
 		}
-		
+
 		logger.OK("自签名证书生成成功 (有效期10年)")
 	} else if !certMgr.ValidateCertificate() {
 		logger.Warn("现有证书无效或已过期，重新生成...")
@@ -698,12 +618,12 @@ func generateSelfSignedCert(certMgr *tlsManager.CertificateManager) {
 			ServerDomains: []string{"localhost"},
 			ValidityDays:  3650,
 		}
-		
+
 		if err := certMgr.GenerateSelfSignedCert(opts); err != nil {
 			logger.Error("重新生成证书失败: %v", err)
 			log.Fatalf("重新生成证书失败: %v", err)
 		}
-		
+
 		logger.OK("证书重新生成成功 (有效期10年)")
 	} else {
 		logger.OK("使用现有证书")
@@ -748,4 +668,3 @@ func validateStartupSecrets(cfg *core.Config) {
 		log.Fatalf("会话安全配置校验失败: admin.session_secret 不能为空、占位符且长度不能少于16位")
 	}
 }
-

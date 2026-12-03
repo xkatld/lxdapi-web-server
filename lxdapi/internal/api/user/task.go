@@ -1,6 +1,8 @@
 package user
 
 import (
+	"strconv"
+
 	"github.com/gin-gonic/gin"
 	"lxdapi/internal/db"
 	"lxdapi/models"
@@ -8,22 +10,13 @@ import (
 )
 
 func GetTask(c *gin.Context) {
-	taskID := c.Param("id")
-	if taskID == "" {
-		response.Error(c, 400, "缺少任务ID")
-		return
-	}
-
-	username, _ := c.Get("username")
-
+	task_id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	identity, _ := c.Get("username")
+	username, _ := identity.(string)
 	var task models.Task
-	if err := db.DB.Where("id = ?", taskID).First(&task).Error; err != nil {
+	if err != nil || task_id == 0 || username == "" ||
+		db.DB.Where("id = ? AND user_id = ?", task_id, username).First(&task).Error != nil || task.UserID != username {
 		response.Error(c, 404, "任务不存在")
-		return
-	}
-
-	if task.UserID != username.(string) {
-		response.Error(c, 403, "无权访问该任务")
 		return
 	}
 

@@ -3,10 +3,13 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"lxdapi/internal/cache"
 	"lxdapi/internal/db"
+	"lxdapi/internal/executor"
 	"lxdapi/internal/ipv4"
 	"lxdapi/internal/ipv6"
 	"lxdapi/internal/lxc"
@@ -21,53 +24,220 @@ import (
 	"gorm.io/gorm"
 )
 
+type ContainerCaller struct {
+	Role          string
+	Username      string
+	ContainerName string
+}
+
+func (caller ContainerCaller) elevated() bool {
+	return caller.Role == "admin" || caller.Role == "system"
+}
+
+func (caller ContainerCaller) owner_policy(container *models.Container) (*models.User, error) {
+	if caller.elevated() {
+		return nil, nil
+	}
+	if caller.Username == "" || caller.Username != container.UserID ||
+		(caller.Role != "user" && (caller.Role != "container" || caller.ContainerName != container.Name)) {
+		return nil, fmt.Errorf("无权操作该容器")
+	}
+	owner, err := GetUserByUsername(container.UserID)
+	if err != nil || owner.Username != caller.Username || owner.Status != "active" {
+		return nil, fmt.Errorf("容器所属用户不可用")
+	}
+	return owner, nil
+}
+
+var ErrTemplateForbidden = errors.New("无权使用该容器模板")
+
+func TemplateAllowed(template models.Template, username string) bool {
+	if username == "" {
+		return false
+	}
+	if template.AllowedUsers == "" {
+		return true
+	}
+	var allowed_users []string
+	if err := json.Unmarshal([]byte(template.AllowedUsers), &allowed_users); err != nil || allowed_users == nil {
+		return false
+	}
+	if len(allowed_users) == 0 {
+		return true
+	}
+	for _, allowed_user := range allowed_users {
+		if allowed_user == username {
+			return true
+		}
+	}
+	return false
+}
+
+func ListContainerTemplates(username string) ([]models.TemplateListResponse, error) {
+	var templates []models.Template
+	if err := db.DB.Order("created_at DESC").Find(&templates).Error; err != nil {
+		return nil, err
+	}
+	allowed := make([]models.TemplateListResponse, 0, len(templates))
+	for _, template := range templates {
+		if TemplateAllowed(template, username) {
+			allowed = append(allowed, models.TemplateListResponse{
+				Fingerprint:  template.Fingerprint,
+				Alias:        template.Alias,
+				Architecture: template.Architecture,
+				Description:  template.Description,
+				OS:           template.OS,
+				Release:      template.Release,
+				Size:         template.Size,
+				SizeHuman:    formatSize(template.Size),
+				Public:       template.Public,
+				AutoUpdate:   template.AutoUpdate,
+				UploadedAt:   template.UploadedAt,
+				CreatedAt:    template.CreatedAt.Format("2006-01-02 15:04:05"),
+			})
+		}
+	}
+	return allowed, nil
+}
+
+func ResolveUserTemplate(username, image string) (string, error) {
+	if !lxc.ValidImageIdentifier(image) {
+		return "", ErrTemplateForbidden
+	}
+	image = strings.TrimPrefix(image, "local:")
+	if strings.Contains(image, ":") {
+		return "", ErrTemplateForbidden
+	}
+	var templates []models.Template
+	if err := db.DB.Where("fingerprint = ? OR alias = ?", image, image).Limit(2).Find(&templates).Error; err != nil {
+		return "", err
+	}
+	if len(templates) != 1 || (templates[0].Alias != image && templates[0].Fingerprint != image) || !TemplateAllowed(templates[0], username) {
+		return "", ErrTemplateForbidden
+	}
+	fingerprint := templates[0].Fingerprint
+	if _, err := hex.DecodeString(fingerprint); err != nil || len(fingerprint) != 64 {
+		return "", ErrTemplateForbidden
+	}
+	return "local:" + fingerprint, nil
+}
+
+type ContainerBackend interface {
+	ContainerExists(context.Context, string) bool
+	CreateContainerWithConfig(context.Context, string, string, string, int, string, string, string, string, bool, bool, bool, string, string, string, string, int) error
+	StartContainer(context.Context, string) error
+	StopContainer(context.Context, string) error
+	RestartContainer(context.Context, string) error
+	PauseContainer(context.Context, string) error
+	ResumeContainer(context.Context, string) error
+	GetContainerInfo(context.Context, string) (*lxc.ContainerInfo, error)
+	ExecInContainer(context.Context, string, []string) (string, error)
+	ExecInContainerWithStdin(context.Context, string, string, []string) (string, error)
+	SetRootPassword(context.Context, string, string) error
+	GetContainerMAC(context.Context, string) (string, error)
+	DeleteContainer(context.Context, string) error
+	RebuildContainer(context.Context, string, string) error
+	GetContainerStatus(context.Context, string) (string, error)
+	GetContainerIP(context.Context, string) (string, error)
+	GetContainerIPv6(context.Context, string) (string, error)
+	UpdateContainerConfig(context.Context, string, int, string, string, string, string, string, string, string, int, *bool, *bool, *bool) error
+	GetContainerDNS(context.Context, string) ([]string, error)
+	SetContainerDNS(context.Context, string, []string) error
+}
+
 type ContainerService struct {
-	lxcClient *lxc.Client
+	lxcClient ContainerBackend
 }
 
 func NewContainerService() *ContainerService {
-	return &ContainerService{
-		lxcClient: lxc.NewClient(),
+	return &ContainerService{lxcClient: lxc.NewClient()}
+}
+
+func (s *ContainerService) GetLXCClient() ContainerBackend {
+	return s.lxcClient
+}
+
+func (s *ContainerService) RegisterTaskExecutors() {
+	for _, action := range []string{"create", "reinstall", "update_config"} {
+		executor.RegisterTaskExecutor(action, func(ctx context.Context, name, params_json string) error {
+			var params struct {
+				models.CreateContainerRequest
+				Caller ContainerCaller                      `json:"caller"`
+				Config *models.UpdateContainerConfigRequest `json:"config"`
+			}
+			if err := json.Unmarshal([]byte(params_json), &params); err != nil {
+				return err
+			}
+			if params.Caller.Role == "" {
+				return fmt.Errorf("任务缺少调用者身份")
+			}
+			switch action {
+			case "create":
+				if name != params.Name {
+					return fmt.Errorf("任务容器名称不匹配")
+				}
+				return s.CreateAs(ctx, params.Caller, &params.CreateContainerRequest)
+			case "reinstall":
+				return s.ReinstallAs(ctx, params.Caller, name, params.Image, params.Password)
+			default:
+				if params.Config == nil {
+					return fmt.Errorf("任务缺少容器配置")
+				}
+				_, err := s.UpdateConfigAs(ctx, params.Caller, name, params.Config)
+				return err
+			}
+		})
+	}
+	for action, handle := range map[string]func(context.Context, string) error{
+		"start": s.Start, "stop": s.Stop, "restart": s.Restart, "delete": s.Delete,
+	} {
+		executor.RegisterTaskExecutor(action, func(ctx context.Context, name, _ string) error {
+			return handle(ctx, name)
+		})
 	}
 }
 
-func (s *ContainerService) GetLXCClient() *lxc.Client {
-	return s.lxcClient
+func QueueContainerTask(name, action, username string, caller ContainerCaller, params map[string]interface{}, fn executor.TaskFunc) (*models.Task, error) {
+	if params == nil {
+		params = make(map[string]interface{})
+	}
+	params["caller"] = caller
+	return executor.CreateTask(name, action, username, params, fn)
 }
 
 func generatePassword() string {
 	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*"
 	const length = 16
-	
+
 	password := make([]byte, length)
-	
+
 	upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	lower := "abcdefghijklmnopqrstuvwxyz"
 	digits := "0123456789"
 	special := "!@#$%^&*"
-	
+
 	n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(upper))))
 	password[0] = upper[n.Int64()]
-	
+
 	n, _ = rand.Int(rand.Reader, big.NewInt(int64(len(lower))))
 	password[1] = lower[n.Int64()]
-	
+
 	n, _ = rand.Int(rand.Reader, big.NewInt(int64(len(digits))))
 	password[2] = digits[n.Int64()]
-	
+
 	n, _ = rand.Int(rand.Reader, big.NewInt(int64(len(special))))
 	password[3] = special[n.Int64()]
-	
+
 	for i := 4; i < length; i++ {
 		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
 		password[i] = charset[n.Int64()]
 	}
-	
+
 	for i := length - 1; i > 0; i-- {
 		j, _ := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
 		password[i], password[j.Int64()] = password[j.Int64()], password[i]
 	}
-	
+
 	return string(password)
 }
 
@@ -168,29 +338,45 @@ func (s *ContainerService) setContainerHostname(ctx context.Context, name string
 }
 
 func (s *ContainerService) Create(ctx context.Context, req *models.CreateContainerRequest) error {
-	if err := lxc.ValidateContainerName(req.Name); err != nil {
-		return err
+	return s.CreateAs(ctx, ContainerCaller{}, req)
+}
+
+func (s *ContainerService) CreateAs(ctx context.Context, caller ContainerCaller, input *models.CreateContainerRequest) error {
+	req := *input
+	if !lxc.ValidContainerName(req.Name) || !lxc.ValidImageIdentifier(req.Image) {
+		return fmt.Errorf("容器名称或镜像标识无效")
 	}
-	if err := lxc.ValidateImageName(req.Image); err != nil {
+
+	var user *models.User
+	var err error
+	if caller.elevated() {
+		user, err = GetOrCreateUser(req.Username)
+	} else {
+		if caller.Role != "user" {
+			return fmt.Errorf("无权创建容器")
+		}
+		user, err = caller.owner_policy(&models.Container{UserID: req.Username})
+		if err == nil {
+			req.Image, err = ResolveUserTemplate(caller.Username, req.Image)
+			req.Privileged = false
+			req.AllowNesting = user.AllowNesting
+		}
+	}
+	if err != nil {
 		return err
 	}
 	if s.lxcClient.ContainerExists(ctx, req.Name) {
 		return fmt.Errorf("容器已存在: %s", req.Name)
 	}
-	
-	user, err := GetOrCreateUser(req.Username)
-	if err != nil {
-		return fmt.Errorf("处理用户失败: %v", err)
-	}
-	
+
 	if user.TrafficLocked {
 		return fmt.Errorf("用户流量已超限，无法创建容器")
 	}
-	
+
 	logger.Info("用户确认: %s (ID: %d)", user.Username, user.ID)
-	
+
 	logger.Info("开始创建容器: %s, 镜像: %s", req.Name, req.Image)
-	
+
 	memory := ""
 	if req.Memory > 0 {
 		memory = fmt.Sprintf("%dMB", req.Memory)
@@ -219,37 +405,40 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 	if req.IOWrite > 0 {
 		ioWrite = fmt.Sprintf("%dMB", req.IOWrite)
 	}
-	
+
 	storagePool := NewStorageService().GetDefault()
 	if err := lxc.ValidateStoragePoolName(storagePool); err != nil {
 		return err
 	}
 	logger.Info("使用存储池: %s", storagePool)
-	
+
 	if err := s.lxcClient.CreateContainerWithConfig(ctx, req.Name, req.Image, storagePool, req.CPU, memory, disk, ingress, egress, req.AllowNesting, req.MemorySwap, req.Privileged, "", cpuAllowance, ioRead, ioWrite, req.ProcessesLimit); err != nil {
 		return fmt.Errorf("创建容器失败: %v", err)
 	}
-	
+
 	if err := s.lxcClient.StartContainer(ctx, req.Name); err != nil {
 		logger.Warn("启动容器失败: %v", err)
 	}
-	
-	imageAlias := resolveStoredImageIdentifier(req.Image)
-	
+
+	stored_image := req.Image
+	if caller.elevated() {
+		stored_image = resolveStoredImageIdentifier(req.Image)
+	}
+
 	s.setContainerHostname(ctx, req.Name)
-	
+
 	actualPassword := req.Password
 	if actualPassword == "" {
 		actualPassword = generatePassword()
 		logger.Info("未指定密码，已自动生成密码")
 	}
-	
+
 	if err := s.lxcClient.SetRootPassword(ctx, req.Name, actualPassword); err != nil {
 		logger.Warn("设置root密码失败: %v", err)
 	} else {
 		logger.Info("root密码已设置")
 	}
-	
+
 	macAddress, err := s.lxcClient.GetContainerMAC(ctx, req.Name)
 	if err != nil {
 		logger.Warn("获取容器MAC地址失败: %v", err)
@@ -257,67 +446,67 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 	} else {
 		logger.Info("容器MAC地址: %s", macAddress)
 	}
-	
+
 	time.Sleep(3 * time.Second)
-	
+
 	privateIP := s.getContainerIP(ctx, req.Name)
 	privateIPv6 := s.getContainerIPv6(ctx, req.Name)
-	
+
 	if privateIP != "" {
 		logger.Info("容器内网IPv4: %s", privateIP)
 	} else {
 		logger.Warn("首次未获取到容器内网IPv4，将在后台任务中重试")
 	}
-	
+
 	if privateIPv6 != "" {
 		logger.Info("容器内网IPv6: %s", privateIPv6)
 	} else {
 		logger.Warn("首次未获取到容器内网IPv6，将在后台任务中重试")
 	}
-	
+
 	container := &models.Container{
-		Name:         req.Name,
-		UserID:       req.Username,
-		Image:        imageAlias,
-		Password:     actualPassword,
-		Status:       "stopped",
-		CPU:          req.CPU,
-		Memory:       req.Memory,
-		Disk:         req.Disk,
-		Ingress:          req.Ingress,
-		Egress:           req.Egress,
-		TrafficLimit:     req.TrafficLimit,
-		IPv4PoolLimit:    req.IPv4PoolLimit,
-		IPv4MappingLimit: req.IPv4MappingLimit,
-		IPv6PoolLimit:    req.IPv6PoolLimit,
-		IPv6MappingLimit: req.IPv6MappingLimit,
+		Name:              req.Name,
+		UserID:            req.Username,
+		Image:             stored_image,
+		Password:          actualPassword,
+		Status:            "stopped",
+		CPU:               req.CPU,
+		Memory:            req.Memory,
+		Disk:              req.Disk,
+		Ingress:           req.Ingress,
+		Egress:            req.Egress,
+		TrafficLimit:      req.TrafficLimit,
+		IPv4PoolLimit:     req.IPv4PoolLimit,
+		IPv4MappingLimit:  req.IPv4MappingLimit,
+		IPv6PoolLimit:     req.IPv6PoolLimit,
+		IPv6MappingLimit:  req.IPv6MappingLimit,
 		ReverseProxyLimit: req.ReverseProxyLimit,
-		CPUAllowance:     req.CPUAllowance,
-		IORead:           req.IORead,
-		IOWrite:          req.IOWrite,
-		ProcessesLimit:   req.ProcessesLimit,
-		PrivateIP:        privateIP,
-		PrivateIPv6:  privateIPv6,
-		MacAddress:   macAddress,
-		AllowNesting: req.AllowNesting,
-		MemorySwap:   req.MemorySwap,
-		Privileged:   req.Privileged,
-		Remark:       req.Remark,
+		CPUAllowance:      req.CPUAllowance,
+		IORead:            req.IORead,
+		IOWrite:           req.IOWrite,
+		ProcessesLimit:    req.ProcessesLimit,
+		PrivateIP:         privateIP,
+		PrivateIPv6:       privateIPv6,
+		MacAddress:        macAddress,
+		AllowNesting:      req.AllowNesting,
+		MemorySwap:        req.MemorySwap,
+		Privileged:        req.Privileged,
+		Remark:            req.Remark,
 	}
-	
+
 	if err := db.DB.Create(container).Error; err != nil {
 		logger.Error("保存容器记录失败: %v", err)
 		s.lxcClient.DeleteContainer(ctx, req.Name)
 		return fmt.Errorf("保存容器记录失败: %v", err)
 	}
-	
+
 	needRetryIPv4 := privateIP == ""
 	needRetryIPv6 := privateIPv6 == ""
 	if needRetryIPv4 || needRetryIPv6 {
 		logger.Info("启动后台任务获取容器IP (IPv4: %v, IPv6: %v)", needRetryIPv4, needRetryIPv6)
 		go s.retryGetContainerIPs(req.Name, needRetryIPv4, needRetryIPv6, "", "")
 	}
-	
+
 	if req.TrafficLimit > 0 {
 		traffic := &models.Traffic{
 			ContainerName: req.Name,
@@ -327,17 +516,29 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 			logger.Warn("创建流量记录失败: %v", err)
 		}
 	}
-	
+
 	if _, err := CreateContainerCredential(req.Name); err != nil {
 		logger.Warn("创建容器访问码失败: %v", err)
 	} else {
 		logger.OK("容器访问码已生成: %s", req.Name)
 	}
-	
+
 	logger.OK("容器创建完成: %s (IPv4: %s, IPv6: %s)", req.Name,
-		func() string { if privateIP != "" { return privateIP } else { return "等待获取" } }(),
-		func() string { if privateIPv6 != "" { return privateIPv6 } else { return "等待获取" } }())
-	
+		func() string {
+			if privateIP != "" {
+				return privateIP
+			} else {
+				return "等待获取"
+			}
+		}(),
+		func() string {
+			if privateIPv6 != "" {
+				return privateIPv6
+			} else {
+				return "等待获取"
+			}
+		}())
+
 	var ipSettings models.IPPoolSettings
 	db.DB.First(&ipSettings)
 	if ipSettings.AutoAssign {
@@ -358,22 +559,22 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 			}
 		}
 	}
-	
+
 	var portRangeConfig models.PortRangeConfig
 	db.DB.First(&portRangeConfig)
-	
+
 	if portRangeConfig.V4AutoAllocate22 && container.IPv4MappingLimit >= 1 && privateIP != "" {
 		if err := s.autoAllocateSSHPortV4(ctx, req.Name, req.Username, privateIP, portRangeConfig); err != nil {
 			logger.Warn("自动分配IPv4 SSH端口失败: %v", err)
 		}
 	}
-	
+
 	if portRangeConfig.V6AutoAllocate22 && container.IPv6MappingLimit >= 1 && privateIPv6 != "" {
 		if err := s.autoAllocateSSHPortV6(ctx, req.Name, req.Username, privateIPv6, portRangeConfig); err != nil {
 			logger.Warn("自动分配IPv6 SSH端口失败: %v", err)
 		}
 	}
-	
+
 	if mgr := plugin.GetManager(); mgr != nil {
 		mgr.GetHookManager().TriggerAsync(plugin.HookAfterContainerCreate, ctx, map[string]interface{}{
 			"name":     req.Name,
@@ -381,9 +582,9 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 			"image":    req.Image,
 		})
 	}
-	
+
 	cache.RefreshContainerCache(ctx, req.Name)
-	
+
 	return nil
 }
 
@@ -460,10 +661,17 @@ func IsContainerTrafficLocked(container *models.Container) bool {
 }
 
 func CheckContainerOperationAllowed(container *models.Container, is_user_portal bool, action string) (int, string) {
+	return CheckContainerOperationWithDB(db.DB, container, is_user_portal, action)
+}
+
+func CheckContainerOperationWithDB(connection *gorm.DB, container *models.Container, is_user_portal bool, action string) (int, string) {
 	if container == nil {
 		return 404, "容器不存在"
 	}
-	if locked, msg := cache.CheckContainerTrafficLock(*container); locked {
+	if connection == nil {
+		return 500, "数据库不可用"
+	}
+	if locked, msg := cache.CheckContainerTrafficLockWithDB(connection, *container); locked {
 		return 403, msg
 	}
 	if strings.ToLower(container.Status) == "frozen" {
@@ -482,6 +690,9 @@ func CheckContainerOperationAllowed(container *models.Container, is_user_portal 
 }
 
 func CheckContainerOperationByName(name string, is_user_portal bool, action string) (int, string) {
+	if db.DB == nil {
+		return 500, "数据库不可用"
+	}
 	var container models.Container
 	if err := db.DB.Where("name = ?", name).First(&container).Error; err != nil {
 		return 404, "容器不存在"
@@ -490,34 +701,94 @@ func CheckContainerOperationByName(name string, is_user_portal bool, action stri
 }
 
 func (s *ContainerService) Reinstall(ctx context.Context, name, image, password string) error {
-	if err := lxc.ValidateContainerName(name); err != nil {
-		return err
-	}
-	var container models.Container
-	if err := db.DB.Where("name = ?", name).First(&container).Error; err != nil {
-		return fmt.Errorf("容器不存在: %v", err)
-	}
+	return s.ReinstallAs(ctx, ContainerCaller{}, name, image, password)
+}
 
-	logger.Info("开始重装容器: %s", name)
-
-	if image == "" {
-		image = resolveHistoricalImageIdentifier(container.Image)
-	} else {
-		image = resolveStoredImageIdentifier(image)
+func reinstall_image(container *models.Container, config map[string]interface{}) string {
+	if config == nil {
+		_ = json.Unmarshal([]byte(container.ConfigJSON), &config)
 	}
-	if err := lxc.ValidateImageName(image); err != nil {
-		return err
-	}
-
-	needCreate := false
-	if s.lxcClient.ContainerExists(ctx, name) {
-		if err := s.lxcClient.RebuildContainer(ctx, name, image); err != nil {
-			logger.Warn("rebuild 失败，尝试删除后重建: %v", err)
-			s.lxcClient.DeleteContainer(ctx, name)
-			needCreate = true
+	if fingerprint, ok := config["volatile.base_image"].(string); ok && len(fingerprint) == 64 {
+		if _, err := hex.DecodeString(fingerprint); err == nil {
+			return "local:" + fingerprint
 		}
-	} else {
-		needCreate = true
+	}
+	return container.Image
+}
+
+func (s *ContainerService) ReinstallAs(ctx context.Context, caller ContainerCaller, name, image, password string) error {
+	if !lxc.ValidContainerName(name) {
+		return fmt.Errorf("容器名称无效")
+	}
+	container, err := s.Get(name)
+	if err != nil || container.Name != name {
+		return fmt.Errorf("容器不存在")
+	}
+	owner, err := caller.owner_policy(container)
+	if err != nil {
+		return err
+	}
+	if owner != nil {
+		if code, message := CheckContainerOperationAllowed(container, caller.Role == "user", "reinstall"); code != 0 {
+			return errors.New(message)
+		}
+	}
+
+	if image != "" {
+		if !lxc.ValidImageIdentifier(image) {
+			return fmt.Errorf("镜像标识无效，请指定可用模板")
+		}
+		if owner != nil {
+			image, err = ResolveUserTemplate(owner.Username, image)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	needCreate := !s.lxcClient.ContainerExists(ctx, name)
+	var info *lxc.ContainerInfo
+	if !needCreate && (image == "" || owner != nil) {
+		info, err = s.lxcClient.GetContainerInfo(ctx, name)
+		if err != nil {
+			return err
+		}
+	}
+	if image == "" {
+		var config map[string]interface{}
+		if info != nil {
+			config = info.Config
+		}
+		image = resolveHistoricalImageIdentifier(reinstall_image(container, config))
+		if !lxc.ValidImageIdentifier(image) {
+			return fmt.Errorf("镜像标识无效，请指定可用模板")
+		}
+		if owner != nil {
+			image, err = ResolveUserTemplate(owner.Username, image)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if owner != nil {
+		container.Privileged = false
+		container.AllowNesting = container.AllowNesting && owner.AllowNesting
+	}
+
+	if !needCreate {
+		if owner != nil {
+			if !strings.EqualFold(info.Status, "stopped") {
+				if err := s.lxcClient.StopContainer(ctx, name); err != nil {
+					return err
+				}
+			}
+			if err := s.lxcClient.UpdateContainerConfig(ctx, name, 0, "", "", "", "", "", "", "", 0, &container.Privileged, nil, &container.AllowNesting); err != nil {
+				return err
+			}
+		}
+		if err := s.lxcClient.RebuildContainer(ctx, name, image); err != nil {
+			return err
+		}
 	}
 
 	if needCreate {
@@ -571,22 +842,21 @@ func (s *ContainerService) Reinstall(ctx context.Context, name, image, password 
 		logger.Info("容器已在运行中，跳过启动")
 	}
 
-	imageAlias := resolveStoredImageIdentifier(image)
-
 	s.setContainerHostname(ctx, name)
 
 	finalPassword := password
 	if finalPassword == "" {
 		finalPassword = container.Password
 	}
-	
+
+	password_updated := false
 	if finalPassword != "" {
 		if err := s.lxcClient.SetRootPassword(ctx, name, finalPassword); err != nil {
 			logger.Warn("设置root密码失败: %v", err)
 		} else {
 			if password != "" {
 				logger.Info("root密码已更新为新密码")
-				db.DB.Model(&models.Container{}).Where("name = ?", name).Update("password", password)
+				password_updated = true
 			} else {
 				logger.Info("root密码已恢复为原密码")
 			}
@@ -595,13 +865,19 @@ func (s *ContainerService) Reinstall(ctx context.Context, name, image, password 
 
 	actualPrivateIP := s.getContainerIP(ctx, name)
 	actualPrivateIPv6 := s.getContainerIPv6(ctx, name)
-	
+
 	updateFields := map[string]interface{}{
-		"image":         imageAlias,
+		"image":         image,
 		"status":        "running",
 		"freeze_source": "",
+		"privileged":    container.Privileged,
+		"allow_nesting": container.AllowNesting,
 	}
-	
+
+	if password_updated {
+		updateFields["password"] = password
+	}
+
 	if actualPrivateIP != "" {
 		if actualPrivateIP != container.PrivateIP {
 			logger.Warn("容器重装后内网IPv4发生变化: %s -> %s", container.PrivateIP, actualPrivateIP)
@@ -611,7 +887,7 @@ func (s *ContainerService) Reinstall(ctx context.Context, name, image, password 
 			logger.OK("容器内网IPv4保持不变: %s", actualPrivateIP)
 		}
 	}
-	
+
 	if actualPrivateIPv6 != "" {
 		if actualPrivateIPv6 != container.PrivateIPv6 {
 			logger.Warn("容器重装后内网IPv6发生变化: %s -> %s", container.PrivateIPv6, actualPrivateIPv6)
@@ -621,9 +897,11 @@ func (s *ContainerService) Reinstall(ctx context.Context, name, image, password 
 			logger.OK("容器内网IPv6保持不变: %s", actualPrivateIPv6)
 		}
 	}
-	
-	db.DB.Model(&models.Container{}).Where("name = ?", name).Updates(updateFields)
-	
+
+	if err := db.DB.Model(container).Updates(updateFields).Error; err != nil {
+		return fmt.Errorf("保存重装配置失败: %w", err)
+	}
+
 	needRetryIPv4 := actualPrivateIP == ""
 	needRetryIPv6 := actualPrivateIPv6 == ""
 	if needRetryIPv4 || needRetryIPv6 {
@@ -631,9 +909,21 @@ func (s *ContainerService) Reinstall(ctx context.Context, name, image, password 
 		go s.retryGetContainerIPs(name, needRetryIPv4, needRetryIPv6, container.PrivateIP, container.PrivateIPv6)
 	}
 
-	logger.OK("容器重装完成: %s (IPv4: %s, IPv6: %s)", name, 
-		func() string { if actualPrivateIP != "" { return actualPrivateIP } else { return "等待获取" } }(),
-		func() string { if actualPrivateIPv6 != "" { return actualPrivateIPv6 } else { return "等待获取" } }())
+	logger.OK("容器重装完成: %s (IPv4: %s, IPv6: %s)", name,
+		func() string {
+			if actualPrivateIP != "" {
+				return actualPrivateIP
+			} else {
+				return "等待获取"
+			}
+		}(),
+		func() string {
+			if actualPrivateIPv6 != "" {
+				return actualPrivateIPv6
+			} else {
+				return "等待获取"
+			}
+		}())
 	return nil
 }
 
@@ -656,7 +946,7 @@ func (s *ContainerService) Delete(ctx context.Context, name string) error {
 			}
 		}
 	}
-	
+
 	var mappingsV6 []models.PortMappingV6
 	if err := db.DB.Where("container_name = ?", name).Find(&mappingsV6).Error; err == nil {
 		pmService := NewPortMappingService()
@@ -666,7 +956,7 @@ func (s *ContainerService) Delete(ctx context.Context, name string) error {
 			}
 		}
 	}
-	
+
 	if ipv4.GlobalManager != nil {
 		if err := ipv4.GlobalManager.ReleaseIPs(name); err != nil {
 			logger.Warn("释放IPv4地址池失败: %v", err)
@@ -674,7 +964,7 @@ func (s *ContainerService) Delete(ctx context.Context, name string) error {
 	} else {
 		db.DB.Unscoped().Where("container_name = ?", name).Delete(&models.IPv4Binding{})
 	}
-	
+
 	if ipv6.GlobalManager != nil {
 		if err := ipv6.GlobalManager.ReleaseIPs(name); err != nil {
 			logger.Warn("释放IPv6地址池失败: %v", err)
@@ -682,28 +972,28 @@ func (s *ContainerService) Delete(ctx context.Context, name string) error {
 	} else {
 		db.DB.Unscoped().Where("container_name = ?", name).Delete(&models.IPv6Binding{})
 	}
-	
+
 	if err := s.lxcClient.DeleteContainer(ctx, name); err != nil {
 		logger.Warn("删除LXD容器失败: %v，继续清理数据库和缓存", err)
 	}
-	
+
 	db.DB.Unscoped().Where("name = ?", name).Delete(&models.Container{})
 	db.DB.Unscoped().Where("container_name = ?", name).Delete(&models.Traffic{})
-	
+
 	if err := DeleteContainerCredential(name); err != nil {
 		logger.Warn("删除容器凭证失败: %v", err)
 	}
-	
+
 	cache.DeleteContainerCache(name)
-	
+
 	logger.OK("容器及相关数据已清理: %s", name)
-	
+
 	if mgr := plugin.GetManager(); mgr != nil {
 		mgr.GetHookManager().TriggerAsync(plugin.HookAfterContainerDelete, ctx, map[string]interface{}{
 			"container_name": name,
 		})
 	}
-	
+
 	return nil
 }
 
@@ -753,13 +1043,13 @@ func (s *ContainerService) ResetPassword(ctx context.Context, name, password str
 	if !s.lxcClient.ContainerExists(ctx, name) {
 		return fmt.Errorf("容器不存在: %s", name)
 	}
-	
+
 	if err := s.lxcClient.SetRootPassword(ctx, name, password); err != nil {
 		return fmt.Errorf("设置密码失败: %v", err)
 	}
-	
+
 	db.DB.Model(&models.Container{}).Where("name = ?", name).Update("password", password)
-	
+
 	logger.OK("容器 %s 密码重置成功", name)
 	return nil
 }
@@ -786,15 +1076,15 @@ func (s *ContainerService) GetInfo(ctx context.Context, name string) (map[string
 		"freeze_source":       container.FreezeSource,
 		"traffic_locked":      IsContainerTrafficLocked(&container),
 		"image":               container.Image,
-		"password":           container.Password,
-		"cpu":                0,
-		"memory":             "",
-		"disk":               "",
-		"cpu_usage":          0.0,
-		"memory_usage":       "",
-		"memory_usage_raw":   0,
-		"disk_usage":         "",
-		"disk_usage_raw":     0,
+		"password":            container.Password,
+		"cpu":                 0,
+		"memory":              "",
+		"disk":                "",
+		"cpu_usage":           0.0,
+		"memory_usage":        "",
+		"memory_usage_raw":    0,
+		"disk_usage":          "",
+		"disk_usage_raw":      0,
 		"traffic_usage":       "",
 		"traffic_usage_raw":   0,
 		"traffic_limit":       container.TrafficLimit,
@@ -804,10 +1094,10 @@ func (s *ContainerService) GetInfo(ctx context.Context, name string) (map[string
 		"ipv6_mapping_limit":  container.IPv6MappingLimit,
 		"reverse_proxy_limit": container.ReverseProxyLimit,
 		"ipv4":                []string{},
-		"ipv6":               []string{},
-		"config":             info.Config,
-		"created_at":         info.Created,
-		"last_sync":          "",
+		"ipv6":                []string{},
+		"config":              info.Config,
+		"created_at":          info.Created,
+		"last_sync":           "",
 	}
 
 	if container.Image == "" {
@@ -929,15 +1219,15 @@ func (s *ContainerService) retryGetContainerIPs(containerName string, needIPv4, 
 	ctx := context.Background()
 	maxRetries := 10
 	retryInterval := 2
-	
+
 	logger.Info("启动后台任务获取容器 %s 的IP地址 (IPv4: %v, IPv6: %v)", containerName, needIPv4, needIPv6)
-	
+
 	for i := 0; i < maxRetries; i++ {
 		time.Sleep(time.Duration(retryInterval) * time.Second)
-		
+
 		updateFields := make(map[string]interface{})
 		updated := false
-		
+
 		if needIPv4 {
 			if ipv4 := s.getContainerIP(ctx, containerName); ipv4 != "" {
 				updateFields["private_ip"] = ipv4
@@ -949,7 +1239,7 @@ func (s *ContainerService) retryGetContainerIPs(containerName string, needIPv4, 
 				updated = true
 			}
 		}
-		
+
 		if needIPv6 {
 			if ipv6 := s.getContainerIPv6(ctx, containerName); ipv6 != "" {
 				updateFields["private_ipv6"] = ipv6
@@ -961,17 +1251,17 @@ func (s *ContainerService) retryGetContainerIPs(containerName string, needIPv4, 
 				updated = true
 			}
 		}
-		
+
 		if updated {
 			db.DB.Model(&models.Container{}).Where("name = ?", containerName).Updates(updateFields)
 		}
-		
+
 		if !needIPv4 && !needIPv6 {
 			logger.OK("后台任务完成：容器 %s 的所有IP地址已获取", containerName)
 			return
 		}
 	}
-	
+
 	if needIPv4 {
 		logger.Warn("后台任务超时：容器 %s 的IPv4地址获取失败（已重试%d次）", containerName, maxRetries)
 	}
@@ -1082,18 +1372,18 @@ func (s *ContainerService) updateContainerIPv6Rules(containerName, oldIP, newIP 
 
 func getContainerCPUUsagePercent(ctx context.Context, containerName string) float64 {
 	lxcClient := lxc.NewClient()
-	
+
 	output, err := lxcClient.ExecInContainer(ctx, containerName, []string{"sh", "-c", "vmstat 1 2 | tail -1 | awk '{print $15}'"})
 	if err != nil {
 		return 0
 	}
-	
+
 	idleStr := strings.TrimSpace(output)
 	idlePercent, err := strconv.ParseFloat(idleStr, 64)
 	if err != nil {
 		return 0
 	}
-	
+
 	cpuUsage := 100 - idlePercent
 	if cpuUsage < 0 {
 		cpuUsage = 0
@@ -1101,7 +1391,7 @@ func getContainerCPUUsagePercent(ctx context.Context, containerName string) floa
 	if cpuUsage > 100 {
 		cpuUsage = 100
 	}
-	
+
 	return cpuUsage
 }
 
@@ -1118,12 +1408,32 @@ func formatBytes(bytes uint64) string {
 	return fmt.Sprintf("%.2f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
-func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *models.UpdateContainerConfigRequest) ([]string, error) {
-	container, err := s.Get(name)
-	if err != nil {
-		return nil, fmt.Errorf("容器不存在: %s", name)
+func (s *ContainerService) UpdateConfigAs(ctx context.Context, caller ContainerCaller, name string, input *models.UpdateContainerConfigRequest) ([]string, error) {
+	if !lxc.ValidContainerName(name) {
+		return nil, fmt.Errorf("容器名称无效")
 	}
-
+	container, err := s.Get(name)
+	if err != nil || container.Name != name {
+		return nil, fmt.Errorf("容器不存在")
+	}
+	owner, err := caller.owner_policy(container)
+	if err != nil {
+		return nil, err
+	}
+	req := *input
+	if owner != nil {
+		if code, message := CheckContainerOperationAllowed(container, caller.Role == "user", "update_config"); code != 0 {
+			return nil, errors.New(message)
+		}
+		if caller.Role != "user" || req.Privileged != nil || (req.AllowNesting != nil && !owner.AllowNesting) {
+			return nil, fmt.Errorf("无权修改特权或嵌套配置")
+		}
+		disabled := false
+		req.Privileged = &disabled
+		if !owner.AllowNesting {
+			req.AllowNesting = &disabled
+		}
+	}
 	if !s.lxcClient.ContainerExists(ctx, name) {
 		return nil, fmt.Errorf("容器在LXD中不存在: %s", name)
 	}
@@ -1201,27 +1511,20 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 		updated = append(updated, "processes_limit")
 	}
 
-	if cpu > 0 || memory != "" || disk != "" || ingress != "" || egress != "" || cpuAllowance != "" || ioRead != "" || ioWrite != "" || processesLimit > 0 || req.Privileged != nil || req.MemorySwap != nil || req.AllowNesting != nil {
-		if err := s.lxcClient.UpdateContainerConfig(ctx, name, cpu, memory, disk, ingress, egress, cpuAllowance, ioRead, ioWrite, processesLimit, req.Privileged, req.MemorySwap, req.AllowNesting); err != nil {
-			return nil, fmt.Errorf("更新LXD配置失败: %v", err)
-		}
-	}
-
 	if req.TrafficLimit != nil && *req.TrafficLimit >= 0 {
 		dbUpdates["traffic_limit"] = *req.TrafficLimit
 		updated = append(updated, "traffic_limit")
-		db.DB.Model(&models.Traffic{}).Where("container_name = ?", name).Update("limit_gb", *req.TrafficLimit)
 	}
 
 	if req.IPv4PoolLimit != nil && *req.IPv4PoolLimit >= 0 {
 		var existingBindings []models.IPv4Binding
 		db.DB.Where("container_name = ?", name).Find(&existingBindings)
 		usedCount := len(existingBindings)
-		
+
 		if *req.IPv4PoolLimit < usedCount {
 			return nil, fmt.Errorf("IPv4地址池限制不能小于已用数量，已用%d个地址", usedCount)
 		}
-		
+
 		dbUpdates["ipv4_pool_limit"] = *req.IPv4PoolLimit
 		updated = append(updated, "ipv4_pool_limit")
 	}
@@ -1229,7 +1532,7 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 	if req.IPv4MappingLimit != nil && *req.IPv4MappingLimit >= 0 {
 		var existingMappings []models.PortMappingV4
 		db.DB.Where("container_name = ?", name).Find(&existingMappings)
-		
+
 		ruleMap := make(map[string]int)
 		for _, m := range existingMappings {
 			key := fmt.Sprintf("%d-%d-%d-%s", m.PublicPort, m.PublicPortEnd, m.ContainerPort, m.Protocol)
@@ -1241,16 +1544,16 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 				}
 			}
 		}
-		
+
 		usedPorts := 0
 		for _, count := range ruleMap {
 			usedPorts += count
 		}
-		
+
 		if *req.IPv4MappingLimit < usedPorts {
 			return nil, fmt.Errorf("IPv4端口映射限制不能小于已用端口数，已用%d个端口", usedPorts)
 		}
-		
+
 		dbUpdates["ipv4_mapping_limit"] = *req.IPv4MappingLimit
 		updated = append(updated, "ipv4_mapping_limit")
 	}
@@ -1259,11 +1562,11 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 		var existingBindings []models.IPv6Binding
 		db.DB.Where("container_name = ?", name).Find(&existingBindings)
 		usedCount := len(existingBindings)
-		
+
 		if *req.IPv6PoolLimit < usedCount {
 			return nil, fmt.Errorf("IPv6地址池限制不能小于已用数量，已用%d个地址", usedCount)
 		}
-		
+
 		dbUpdates["ipv6_pool_limit"] = *req.IPv6PoolLimit
 		updated = append(updated, "ipv6_pool_limit")
 	}
@@ -1271,7 +1574,7 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 	if req.IPv6MappingLimit != nil && *req.IPv6MappingLimit >= 0 {
 		var existingMappings []models.PortMappingV6
 		db.DB.Where("container_name = ?", name).Find(&existingMappings)
-		
+
 		ruleMap := make(map[string]int)
 		for _, m := range existingMappings {
 			key := fmt.Sprintf("%d-%d-%d-%s", m.PublicPort, m.PublicPortEnd, m.ContainerPort, m.Protocol)
@@ -1283,16 +1586,16 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 				}
 			}
 		}
-		
+
 		usedPorts := 0
 		for _, count := range ruleMap {
 			usedPorts += count
 		}
-		
+
 		if *req.IPv6MappingLimit < usedPorts {
 			return nil, fmt.Errorf("IPv6端口映射限制不能小于已用端口数，已用%d个端口", usedPorts)
 		}
-		
+
 		dbUpdates["ipv6_mapping_limit"] = *req.IPv6MappingLimit
 		updated = append(updated, "ipv6_mapping_limit")
 	}
@@ -1301,11 +1604,11 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 		var existingProxies []models.ReverseProxy
 		db.DB.Where("container_name = ?", name).Find(&existingProxies)
 		usedCount := len(existingProxies)
-		
+
 		if *req.ReverseProxyLimit < usedCount {
 			return nil, fmt.Errorf("反向代理限制不能小于已用数量，已用%d个代理", usedCount)
 		}
-		
+
 		dbUpdates["reverse_proxy_limit"] = *req.ReverseProxyLimit
 		updated = append(updated, "reverse_proxy_limit")
 	}
@@ -1333,9 +1636,22 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 		updated = append(updated, "allow_nesting")
 	}
 
+	if cpu > 0 || memory != "" || disk != "" || ingress != "" || egress != "" || cpuAllowance != "" || ioRead != "" || ioWrite != "" || processesLimit > 0 || req.Privileged != nil || req.MemorySwap != nil || req.AllowNesting != nil {
+		if err := s.lxcClient.UpdateContainerConfig(ctx, name, cpu, memory, disk, ingress, egress, cpuAllowance, ioRead, ioWrite, processesLimit, req.Privileged, req.MemorySwap, req.AllowNesting); err != nil {
+			return nil, fmt.Errorf("更新LXD配置失败: %v", err)
+		}
+	}
+
 	if len(dbUpdates) > 0 {
-		if err := db.DB.Model(&models.Container{}).Where("name = ?", name).Updates(dbUpdates).Error; err != nil {
-			return nil, fmt.Errorf("更新数据库失败: %v", err)
+		if err := db.DB.Transaction(func(tx *gorm.DB) error {
+			if limit, ok := dbUpdates["traffic_limit"]; ok {
+				if err := tx.Model(&models.Traffic{}).Where("container_name = ?", name).Update("limit_gb", limit).Error; err != nil {
+					return err
+				}
+			}
+			return tx.Model(container).Updates(dbUpdates).Error
+		}); err != nil {
+			return nil, fmt.Errorf("更新数据库失败: %w", err)
 		}
 	}
 
@@ -1350,26 +1666,26 @@ func (s *ContainerService) GetConfig(name string) (map[string]interface{}, error
 	}
 
 	return map[string]interface{}{
-		"name":               container.Name,
-		"cpu":                container.CPU,
-		"memory":             container.Memory,
-		"disk":               container.Disk,
-		"ingress":            container.Ingress,
-		"egress":             container.Egress,
-		"cpu_allowance":      container.CPUAllowance,
-		"io_read":            container.IORead,
-		"io_write":           container.IOWrite,
-		"processes_limit":    container.ProcessesLimit,
-		"traffic_limit":      container.TrafficLimit,
-		"ipv4_pool_limit":    container.IPv4PoolLimit,
-		"ipv4_mapping_limit": container.IPv4MappingLimit,
-		"ipv6_pool_limit":    container.IPv6PoolLimit,
-		"ipv6_mapping_limit": container.IPv6MappingLimit,
+		"name":                container.Name,
+		"cpu":                 container.CPU,
+		"memory":              container.Memory,
+		"disk":                container.Disk,
+		"ingress":             container.Ingress,
+		"egress":              container.Egress,
+		"cpu_allowance":       container.CPUAllowance,
+		"io_read":             container.IORead,
+		"io_write":            container.IOWrite,
+		"processes_limit":     container.ProcessesLimit,
+		"traffic_limit":       container.TrafficLimit,
+		"ipv4_pool_limit":     container.IPv4PoolLimit,
+		"ipv4_mapping_limit":  container.IPv4MappingLimit,
+		"ipv6_pool_limit":     container.IPv6PoolLimit,
+		"ipv6_mapping_limit":  container.IPv6MappingLimit,
 		"reverse_proxy_limit": container.ReverseProxyLimit,
-		"remark":             container.Remark,
-		"privileged":         container.Privileged,
-		"memory_swap":        container.MemorySwap,
-		"allow_nesting":      container.AllowNesting,
+		"remark":              container.Remark,
+		"privileged":          container.Privileged,
+		"memory_swap":         container.MemorySwap,
+		"allow_nesting":       container.AllowNesting,
 	}, nil
 }
 
@@ -1386,7 +1702,7 @@ func (s *ContainerService) autoAllocateSSHPortV4(ctx context.Context, containerN
 	if err := db.DB.Find(&natConfigs).Error; err != nil || len(natConfigs) == 0 {
 		return fmt.Errorf("未配置IPv4 NAT")
 	}
-	
+
 	natConfig := natConfigs[0]
 	displayIP := natConfig.DisplayIP
 	if displayIP == "" {
@@ -1398,12 +1714,12 @@ func (s *ContainerService) autoAllocateSSHPortV4(ctx context.Context, containerN
 	if err != nil {
 		return err
 	}
-	
+
 	_, err = portMappingSvc.AllocateV4Mapping(ctx, containerName, userID, natConfig.IP, displayIP, publicPort, publicPort, 22, 22, "tcp", natConfig.Interface, "Auto-allocated SSH port")
 	if err != nil {
 		return err
 	}
-	
+
 	logger.OK("自动分配IPv4 SSH端口: %s -> %s:%d", containerName, displayIP, publicPort)
 	return nil
 }
@@ -1421,7 +1737,7 @@ func (s *ContainerService) autoAllocateSSHPortV6(ctx context.Context, containerN
 	if err := db.DB.Find(&natConfigs).Error; err != nil || len(natConfigs) == 0 {
 		return fmt.Errorf("未配置IPv6 NAT")
 	}
-	
+
 	natConfig := natConfigs[0]
 	displayIP := natConfig.DisplayIP
 	if displayIP == "" {
@@ -1433,12 +1749,12 @@ func (s *ContainerService) autoAllocateSSHPortV6(ctx context.Context, containerN
 	if err != nil {
 		return err
 	}
-	
+
 	_, err = portMappingSvc.AllocateV6Mapping(ctx, containerName, userID, natConfig.IP, displayIP, publicPort, publicPort, 22, 22, "tcp", natConfig.Interface, "Auto-allocated SSH port")
 	if err != nil {
 		return err
 	}
-	
+
 	logger.OK("自动分配IPv6 SSH端口: %s -> %s:%d", containerName, displayIP, publicPort)
 	return nil
 }

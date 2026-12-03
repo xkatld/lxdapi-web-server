@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"lxdapi/internal/db"
+	"lxdapi/internal/lxc"
 	"lxdapi/models"
+	"lxdapi/pkg/auth"
 )
 
 func generateContainerHash() (string, error) {
@@ -49,7 +51,7 @@ func GetContainerCredential(containerName string) (*models.ContainerCredential, 
 
 func GetContainerByHash(hash string) (*models.ContainerCredential, error) {
 	var credential models.ContainerCredential
-	if err := db.DB.Where("hash = ?", hash).First(&credential).Error; err != nil {
+	if err := db.DB.Where("hash = ?", hash).First(&credential).Error; err != nil || credential.Hash != hash {
 		return nil, fmt.Errorf("无效的容器Hash")
 	}
 	return &credential, nil
@@ -82,3 +84,33 @@ func RegenerateContainerHash(containerName string) (*models.ContainerCredential,
 	return &credential, nil
 }
 
+func CanAccessContainerConsole(level auth.APILevel, username, credential_container, hostname string) bool {
+	if db.DB == nil || !lxc.ValidContainerName(hostname) {
+		return false
+	}
+	switch level {
+	case auth.LevelUser:
+		if username == "" {
+			return false
+		}
+	case auth.LevelContainer:
+		if credential_container != hostname {
+			return false
+		}
+	case auth.LevelAdmin, auth.LevelSystem:
+	default:
+		return false
+	}
+	var container models.Container
+	if err := db.DB.Where("name = ?", hostname).First(&container).Error; err != nil || container.Name != hostname {
+		return false
+	}
+	if level == auth.LevelUser && container.UserID != username {
+		return false
+	}
+	if level == auth.LevelUser || level == auth.LevelContainer {
+		code, _ := CheckContainerOperationAllowed(&container, level == auth.LevelUser, "console")
+		return code == 0
+	}
+	return true
+}
