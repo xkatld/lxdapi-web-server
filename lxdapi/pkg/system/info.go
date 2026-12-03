@@ -1,11 +1,13 @@
 package system
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
-	"os"
 )
+
+const VERSION = "v2.1.6"
 
 type SystemInfo struct {
 	Name         string `json:"name"`
@@ -21,24 +23,24 @@ type SystemInfo struct {
 func GetSystemInfo() *SystemInfo {
 	info := &SystemInfo{
 		Name:        "lxdapi",
-		Version:     "v2.1.5",
+		Version:     VERSION,
 		Description: "LXD容器管理后端API服务",
 		OS:          runtime.GOOS,
 		Arch:        runtime.GOARCH,
 	}
-	
+
 	if lxdVersion := getLXDVersion(); lxdVersion != "" {
 		info.LXDVersion = lxdVersion
 	}
-	
+
 	if kernel := getKernelVersion(); kernel != "" {
 		info.Kernel = kernel
 	}
-	
+
 	if distro := getDistribution(); distro != "" {
 		info.Distribution = distro
 	}
-	
+
 	return info
 }
 
@@ -65,7 +67,7 @@ func getDistribution() string {
 	if err != nil {
 		return ""
 	}
-	
+
 	lines := strings.Split(string(data), "\n")
 	for _, line := range lines {
 		if strings.HasPrefix(line, "PRETTY_NAME=") {
@@ -74,6 +76,6 @@ func getDistribution() string {
 			return name
 		}
 	}
-	
+
 	return ""
 }

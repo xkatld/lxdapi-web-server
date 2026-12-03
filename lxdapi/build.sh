@@ -59,13 +59,11 @@ mkdir -p release/lxdapi-amd64
 cp lxdapi-amd64 release/lxdapi-amd64/
 cp -r configs release/lxdapi-amd64/
 
-# 打包 OpenGFW 插件
 mkdir -p release/lxdapi-amd64/plugins/opengfw/bin
 mkdir -p release/lxdapi-amd64/plugins/opengfw/data
 cp plugins/opengfw/bin/OpenGFW-linux-amd64 release/lxdapi-amd64/plugins/opengfw/bin/
 cp plugins/opengfw/data/*.dat release/lxdapi-amd64/plugins/opengfw/data/
 
-# 打包 Nginx 插件
 mkdir -p release/lxdapi-amd64/plugins/nginx/conf/sites
 mkdir -p release/lxdapi-amd64/plugins/nginx/ssl
 cp plugins/nginx/*.tmpl release/lxdapi-amd64/plugins/nginx/ 2>/dev/null || true
@@ -84,13 +82,11 @@ mkdir -p release/lxdapi-arm64
 cp lxdapi-arm64 release/lxdapi-arm64/
 cp -r configs release/lxdapi-arm64/
 
-# 打包 OpenGFW 插件（仅对应架构）
 mkdir -p release/lxdapi-arm64/plugins/opengfw/bin
 mkdir -p release/lxdapi-arm64/plugins/opengfw/data
 cp plugins/opengfw/bin/OpenGFW-linux-arm64 release/lxdapi-arm64/plugins/opengfw/bin/
 cp plugins/opengfw/data/*.dat release/lxdapi-arm64/plugins/opengfw/data/
 
-# 打包 Nginx 插件
 mkdir -p release/lxdapi-arm64/plugins/nginx/conf/sites
 mkdir -p release/lxdapi-arm64/plugins/nginx/ssl
 cp plugins/nginx/*.tmpl release/lxdapi-arm64/plugins/nginx/ 2>/dev/null || true

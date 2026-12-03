@@ -33,12 +33,12 @@ func (cm *CertificateManager) EnsureDirectories() error {
 	if err := os.MkdirAll(certDir, 0755); err != nil {
 		return fmt.Errorf("创建证书目录失败: %v", err)
 	}
-	
+
 	keyDir := filepath.Dir(cm.keyFile)
 	if err := os.MkdirAll(keyDir, 0755); err != nil {
 		return fmt.Errorf("创建密钥目录失败: %v", err)
 	}
-	
+
 	return nil
 }
 
@@ -97,21 +97,21 @@ func (cm *CertificateManager) GenerateSelfSignedCert(opts GenerateOptions) error
 	if err := cm.EnsureDirectories(); err != nil {
 		return err
 	}
-	
+
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return fmt.Errorf("生成私钥失败: %v", err)
 	}
-	
+
 	notBefore := time.Now()
 	notAfter := notBefore.Add(time.Duration(opts.ValidityDays) * 24 * time.Hour)
-	
+
 	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
 	if err != nil {
 		return fmt.Errorf("生成序列号失败: %v", err)
 	}
-	
+
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
@@ -127,47 +127,47 @@ func (cm *CertificateManager) GenerateSelfSignedCert(opts GenerateOptions) error
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 	}
-	
+
 	for _, ip := range opts.ServerIPs {
 		if parsedIP := net.ParseIP(ip); parsedIP != nil {
 			template.IPAddresses = append(template.IPAddresses, parsedIP)
 		}
 	}
-	
+
 	for _, domain := range opts.ServerDomains {
 		template.DNSNames = append(template.DNSNames, domain)
 	}
-	
+
 	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
 	if err != nil {
 		return fmt.Errorf("创建证书失败: %v", err)
 	}
-	
+
 	certOut, err := os.Create(cm.certFile)
 	if err != nil {
 		return fmt.Errorf("创建证书文件失败: %v", err)
 	}
 	defer certOut.Close()
-	
+
 	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes}); err != nil {
 		return fmt.Errorf("编码证书失败: %v", err)
 	}
-	
+
 	keyOut, err := os.OpenFile(cm.keyFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("创建私钥文件失败: %v", err)
 	}
 	defer keyOut.Close()
-	
+
 	privBytes, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		return fmt.Errorf("编码私钥失败: %v", err)
 	}
-	
+
 	if err := pem.Encode(keyOut, &pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}); err != nil {
 		return fmt.Errorf("写入私钥失败: %v", err)
 	}
-	
+
 	return nil
 }
 
@@ -179,7 +179,7 @@ func (cm *CertificateManager) GetCertificateInfo() (map[string]interface{}, erro
 	if err != nil {
 		return nil, err
 	}
-	
+
 	info := map[string]interface{}{
 		"subject":      cert.Subject.String(),
 		"issuer":       cert.Issuer.String(),
@@ -189,11 +189,11 @@ func (cm *CertificateManager) GetCertificateInfo() (map[string]interface{}, erro
 		"ip_addresses": make([]string, 0),
 		"serial":       cert.SerialNumber.String(),
 	}
-	
+
 	for _, ip := range cert.IPAddresses {
 		info["ip_addresses"] = append(info["ip_addresses"].([]string), ip.String())
 	}
-	
+
 	return info, nil
 }
 
@@ -218,12 +218,8 @@ func validate_tls_cert(tls_cert cryptotls.Certificate) error {
 	return nil
 }
 
-func ValidateKeyPair(certPEM, keyPEM string) error {
-	tls_cert, err := cryptotls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
-	if err != nil {
-		return fmt.Errorf("证书与私钥不匹配或格式无效: %w", err)
-	}
-	return validate_tls_cert(tls_cert)
+func ValidateKeyPair(cert_pem, key_pem string) error {
+	return ValidateCertificateChain([]byte(cert_pem), []byte(key_pem))
 }
 
 func (d *DynamicCertLoader) LoadFromFile(certFile, keyFile string) error {
@@ -250,4 +246,3 @@ func (d *DynamicCertLoader) GetCertificate(hello *cryptotls.ClientHelloInfo) (*c
 	}
 	return cert, nil
 }
-
