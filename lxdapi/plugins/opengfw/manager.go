@@ -1,256 +1,327 @@
 package opengfw
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
-	"lxdapi/models"
-	"lxdapi/pkg/logger"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"syscall"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
+	"lxdapi/models"
+	"lxdapi/pkg/fileperm"
 )
 
+const MAX_LOG_LINES = 1000
+const MAX_LOG_BYTES = 1 << 20
+
+var err_invalid_pid = errors.New("防火墙进程编号无效")
+
 type ProcessManager struct {
-	binPath     string
-	configPath  string
-	rulesPath   string
-	pidFile     string
-	logFile     string
-	cmd         *exec.Cmd
-	startTime   time.Time
+	bin_path    string
+	config_path string
+	rules_path  string
+	pid_file    string
+	log_file    string
+	mu          sync.Mutex
+	started_at  time.Time
+	started_pid int
 }
 
-func NewProcessManager(workDir string) *ProcessManager {
+func NewProcessManager(work_dir string) *ProcessManager {
 	return &ProcessManager{
-		binPath:    filepath.Join(workDir, "bin", getBinaryName()),
-		configPath: filepath.Join(workDir, "config.yaml"),
-		rulesPath:  filepath.Join(workDir, "rules.yaml"),
-		pidFile:    filepath.Join(workDir, "opengfw.pid"),
-		logFile:    filepath.Join(workDir, "opengfw.log"),
+		bin_path:    filepath.Join(work_dir, "bin", "OpenGFW-linux-"+runtime.GOARCH),
+		config_path: filepath.Join(work_dir, "config.yaml"),
+		rules_path:  filepath.Join(work_dir, "rules.yaml"),
+		pid_file:    filepath.Join(work_dir, "opengfw.pid"),
+		log_file:    filepath.Join(work_dir, "opengfw.log"),
 	}
 }
 
 func (m *ProcessManager) Start() error {
-	if m.IsRunning() {
-		logger.Warn("OpenGFW 进程已在运行，跳过启动")
-		pid, _ := m.getPID()
-		if pid > 0 {
-			if process, err := os.FindProcess(pid); err == nil {
-				m.cmd = &exec.Cmd{Process: process}
-				m.startTime = time.Now()
-			}
-		}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.start()
+}
+
+func (m *ProcessManager) start() error {
+	fd, _, err := m.verified_process()
+	if err != nil {
+		return err
+	}
+	if fd >= 0 {
+		unix.Close(fd)
 		return nil
 	}
-	
-	if _, err := os.Stat(m.binPath); os.IsNotExist(err) {
-		return fmt.Errorf("OpenGFW 二进制文件不存在: %s", m.binPath)
+	binary, err := os.Lstat(m.bin_path)
+	if err != nil || !binary.Mode().IsRegular() || binary.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("防火墙二进制文件不可用")
 	}
-	
-	if _, err := os.Stat(m.configPath); os.IsNotExist(err) {
-		return fmt.Errorf("配置文件不存在: %s", m.configPath)
+	if binary.Mode().Perm()&0100 == 0 {
+		if err := os.Chmod(m.bin_path, 0700); err != nil {
+			return fmt.Errorf("设置防火墙二进制权限失败")
+		}
 	}
-	
-	if _, err := os.Stat(m.rulesPath); os.IsNotExist(err) {
-		return fmt.Errorf("规则文件不存在: %s", m.rulesPath)
+	for _, path := range []string{m.config_path, m.rules_path} {
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("防火墙运行文件不可用")
+		}
 	}
-	
-	logFile, err := os.OpenFile(m.logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	log_file, err := open_private(m.log_file, unix.O_CREAT|unix.O_WRONLY|unix.O_APPEND)
 	if err != nil {
-		return fmt.Errorf("打开日志文件失败: %v", err)
+		return fmt.Errorf("打开防火墙日志失败")
 	}
-	
-	m.cmd = exec.Command(m.binPath, 
-		"-c", m.configPath,
-		m.rulesPath,
-	)
-	m.cmd.Stdout = logFile
-	m.cmd.Stderr = logFile
-	
-	logger.Info("启动 OpenGFW: %s", m.binPath)
-	if err := m.cmd.Start(); err != nil {
-		logFile.Close()
-		return fmt.Errorf("启动 OpenGFW 失败: %v", err)
+	defer log_file.Close()
+	cmd := exec.Command(m.bin_path, "-c", m.config_path, m.rules_path)
+	cmd.Stdout, cmd.Stderr = log_file, log_file
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动防火墙进程失败")
 	}
-	
-	if err := os.WriteFile(m.pidFile, []byte(fmt.Sprintf("%d", m.cmd.Process.Pid)), 0644); err != nil {
-		logger.Warn("写入 PID 文件失败: %v", err)
+	pid := cmd.Process.Pid
+	if err := fileperm.WritePrivateFile(m.pid_file, []byte(strconv.Itoa(pid))); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("写入进程编号失败")
 	}
-	
-	m.startTime = time.Now()
-	logger.OK("OpenGFW 已启动，PID: %d", m.cmd.Process.Pid)
-	
+	started_at := time.Now()
+	m.started_at, m.started_pid = started_at, pid
 	go func() {
-		m.cmd.Wait()
-		logFile.Close()
-		logger.Warn("OpenGFW 进程已退出")
+		_ = cmd.Wait()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.started_pid == pid && m.started_at == started_at {
+			m.started_at, m.started_pid = time.Time{}, 0
+		}
 	}()
-	
 	return nil
 }
 
 func (m *ProcessManager) Stop() error {
-	pid, err := m.getPID()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stop()
+}
+
+func (m *ProcessManager) stop() error {
+	fd, _, err := m.verified_process()
 	if err != nil {
-		return fmt.Errorf("获取 PID 失败: %v", err)
+		return err
 	}
-	
-	if pid == 0 {
-		return fmt.Errorf("OpenGFW 未运行")
-	}
-	
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("查找进程失败: %v", err)
-	}
-	
-	logger.Info("停止 OpenGFW 进程: PID %d", pid)
-	
-	if err := process.Signal(syscall.SIGTERM); err != nil {
-		if err.Error() == "os: process already finished" {
-			os.Remove(m.pidFile)
-			return nil
+	if fd >= 0 {
+		defer unix.Close(fd)
+		if err := send_process_signal(fd, unix.SIGTERM); err != nil {
+			return err
 		}
-		return fmt.Errorf("发送信号失败: %v", err)
-	}
-	
-	for i := 0; i < 50; i++ {
-		if !m.IsRunning() {
-			break
+		if !wait_process_exit(fd, 5*time.Second) {
+			if err := send_process_signal(fd, unix.SIGKILL); err != nil {
+				return err
+			}
+			if !wait_process_exit(fd, time.Second) {
+				return fmt.Errorf("防火墙进程未停止")
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
-	
-	if m.IsRunning() {
-		logger.Warn("进程未正常退出，强制 kill")
-		process.Kill()
-	}
-	
-	os.Remove(m.pidFile)
-	logger.OK("OpenGFW 已停止")
-	
-	return nil
+	return m.clear_stale_pid()
 }
 
 func (m *ProcessManager) Restart() error {
-	if m.IsRunning() {
-		if err := m.Stop(); err != nil {
-			return fmt.Errorf("停止失败: %v", err)
-		}
-		time.Sleep(time.Second)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.stop(); err != nil {
+		return err
 	}
-	return m.Start()
+	return m.start()
 }
 
-func (m *ProcessManager) Reload() error {
-	pid, err := m.getPID()
-	if err != nil {
-		return fmt.Errorf("获取 PID 失败: %v", err)
+func (m *ProcessManager) reload_if_running() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fd, _, err := m.verified_process()
+	if err != nil || fd < 0 {
+		return err
 	}
-	
-	if pid == 0 {
-		return fmt.Errorf("OpenGFW 未运行")
-	}
-	
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("查找进程失败: %v", err)
-	}
-	
-	logger.Info("热重载 OpenGFW 规则: PID %d", pid)
-	if err := process.Signal(syscall.SIGHUP); err != nil {
-		return fmt.Errorf("发送 SIGHUP 信号失败: %v", err)
-	}
-	
-	logger.OK("规则已热重载")
-	return nil
-}
-
-func (m *ProcessManager) IsRunning() bool {
-	pid, err := m.getPID()
-	if err != nil || pid == 0 {
-		return false
-	}
-	
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	
-	err = process.Signal(syscall.Signal(0))
-	return err == nil
+	defer unix.Close(fd)
+	return send_process_signal(fd, unix.SIGHUP)
 }
 
 func (m *ProcessManager) GetStatus() (*models.FirewallStats, error) {
-	isRunning := m.IsRunning()
-	stats := &models.FirewallStats{
-		Running: isRunning,
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fd, pid, err := m.verified_process()
+	if err != nil {
+		return nil, err
 	}
-	
-	if isRunning && !m.startTime.IsZero() {
-		stats.Uptime = time.Since(m.startTime).Round(time.Second).String()
-	} else if isRunning {
+	stats := &models.FirewallStats{Running: fd >= 0}
+	if stats.Running {
+		unix.Close(fd)
 		stats.Uptime = "未知"
+		if pid == m.started_pid && !m.started_at.IsZero() {
+			stats.Uptime = time.Since(m.started_at).Round(time.Second).String()
+		}
 	}
-	
 	return stats, nil
 }
 
-func (m *ProcessManager) getPID() (int, error) {
-	if _, err := os.Stat(m.pidFile); os.IsNotExist(err) {
-		return 0, nil
+func (m *ProcessManager) verified_process() (int, int, error) {
+	pid, err := m.read_pid()
+	if errors.Is(err, err_invalid_pid) {
+		return -1, 0, m.clear_stale_pid()
 	}
-	
-	data, err := os.ReadFile(m.pidFile)
+	if err != nil || pid == 0 {
+		return -1, 0, err
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return -1, 0, m.clear_stale_pid()
+	}
 	if err != nil {
-		return 0, err
+		return -1, 0, fmt.Errorf("打开防火墙进程句柄失败")
 	}
-	
-	var pid int
-	_, err = fmt.Sscanf(string(data), "%d", &pid)
-	if err != nil {
-		return 0, err
+	actual, actual_err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if wait_process_exit(fd, 0) {
+		unix.Close(fd)
+		return -1, 0, m.clear_stale_pid()
 	}
-	
-	return pid, nil
+	expected, expected_err := os.Lstat(m.bin_path)
+	if actual_err != nil || (expected_err != nil && !errors.Is(expected_err, os.ErrNotExist)) {
+		unix.Close(fd)
+		return -1, 0, fmt.Errorf("防火墙进程身份核验失败")
+	}
+	if expected_err != nil || !expected.Mode().IsRegular() || !os.SameFile(actual, expected) {
+		unix.Close(fd)
+		return -1, 0, m.clear_stale_pid()
+	}
+	return fd, pid, nil
 }
 
-func (m *ProcessManager) GetLogs(lines int) (string, error) {
-	if _, err := os.Stat(m.logFile); os.IsNotExist(err) {
-		return "", nil
+func (m *ProcessManager) clear_stale_pid() error {
+	if err := os.Remove(m.pid_file); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("清理进程编号失败")
 	}
-	
-	cmd := exec.Command("tail", "-n", fmt.Sprintf("%d", lines), m.logFile)
-	output, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("读取日志失败: %v", err)
-	}
-	return string(output), nil
-}
-
-func (m *ProcessManager) ClearLogs() error {
-	if _, err := os.Stat(m.logFile); os.IsNotExist(err) {
-		return nil
-	}
-	
-	if err := os.Truncate(m.logFile, 0); err != nil {
-		return fmt.Errorf("清空日志文件失败: %v", err)
-	}
-	
-	logger.OK("日志文件已清空: %s", m.logFile)
+	m.started_at, m.started_pid = time.Time{}, 0
 	return nil
 }
 
-func getBinaryName() string {
-	arch := runtime.GOARCH
-	switch arch {
-	case "amd64":
-		return "OpenGFW-linux-amd64"
-	case "arm64":
-		return "OpenGFW-linux-arm64"
-	default:
-		return "OpenGFW-linux-amd64"
+func (m *ProcessManager) read_pid() (int, error) {
+	file, err := open_private(m.pid_file, unix.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
 	}
+	if err != nil {
+		return 0, fmt.Errorf("读取防火墙进程编号失败")
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 32))
+	if err != nil {
+		return 0, fmt.Errorf("读取防火墙进程编号失败")
+	}
+	if len(data) == 32 {
+		return 0, err_invalid_pid
+	}
+	return parse_pid(string(data))
+}
+
+func parse_pid(raw string) (int, error) {
+	pid, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 31)
+	if err != nil || pid < 2 {
+		return 0, err_invalid_pid
+	}
+	return int(pid), nil
+}
+
+func wait_process_exit(fd int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		remaining := max(0, time.Until(deadline))
+		count, err := unix.Poll(poll, int((remaining+time.Millisecond-1)/time.Millisecond))
+		if errors.Is(err, unix.EINTR) && remaining > 0 {
+			continue
+		}
+		return err == nil && count == 1 && poll[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0
+	}
+}
+
+func send_process_signal(fd int, signal unix.Signal) error {
+	if err := unix.PidfdSendSignal(fd, signal, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("发送防火墙进程信号失败")
+	}
+	return nil
+}
+
+func (m *ProcessManager) GetLogs(lines int) (string, error) {
+	if lines < 1 || lines > MAX_LOG_LINES {
+		return "", fmt.Errorf("请求的日志行数超出范围")
+	}
+	file, err := open_private(m.log_file, unix.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取防火墙日志失败")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", fmt.Errorf("读取防火墙日志失败")
+	}
+	size := info.Size()
+	offset := max(0, size-MAX_LOG_BYTES)
+	data, err := io.ReadAll(io.NewSectionReader(file, offset, size-offset))
+	if err != nil {
+		return "", fmt.Errorf("读取防火墙日志失败")
+	}
+	end := len(data)
+	if end > 0 && data[end-1] == '\n' {
+		end--
+	}
+	for i := 0; i < lines; i++ {
+		end = bytes.LastIndexByte(data[:end], '\n')
+		if end < 0 {
+			return string(data), nil
+		}
+	}
+	return string(data[end+1:]), nil
+}
+
+func (m *ProcessManager) ClearLogs() error {
+	file, err := open_private(m.log_file, unix.O_WRONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("打开防火墙日志失败")
+	}
+	defer file.Close()
+	if err := file.Truncate(0); err != nil {
+		return fmt.Errorf("清空防火墙日志失败")
+	}
+	return nil
+}
+
+func open_private(path string, flags int) (*os.File, error) {
+	fd, err := unix.Open(path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
+		return nil, fmt.Errorf("运行文件无效")
+	}
+	if info.Mode().Perm() != 0600 {
+		if err := file.Chmod(0600); err != nil {
+			file.Close()
+			return nil, err
+		}
+	}
+	return file, nil
 }

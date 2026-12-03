@@ -1,33 +1,34 @@
 package opengfw
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 	"lxdapi/internal/db"
 	"lxdapi/internal/middleware"
 	"lxdapi/models"
-	"lxdapi/pkg/logger"
+	"lxdapi/pkg/fileperm"
 	"lxdapi/pkg/plugin"
-	"os"
-	"path/filepath"
-
-	"github.com/gin-gonic/gin"
 )
 
 var _ plugin.Plugin = (*OpenGFWPlugin)(nil)
 
 type OpenGFWPlugin struct {
-	workDir          string
-	processManager   *ProcessManager
-	nftablesManager  *NFTablesManager
-	ruleGenerator    *RuleGeneratorV3
-	config           *models.FirewallConfig
+	work_dir         string
+	process_manager  *ProcessManager
+	nftables_manager *NFTablesManager
+	mu               sync.Mutex
 }
 
 func NewOpenGFWPlugin() *OpenGFWPlugin {
-	workDir := "plugins/opengfw"
-	return &OpenGFWPlugin{
-		workDir: workDir,
-	}
+	return &OpenGFWPlugin{work_dir: "plugins/opengfw"}
 }
 
 func (p *OpenGFWPlugin) Name() string {
@@ -43,163 +44,168 @@ func (p *OpenGFWPlugin) Description() string {
 }
 
 func (p *OpenGFWPlugin) Init() error {
-	logger.Info("初始化 OpenGFW 插件...")
-	
-	if _, err := os.Stat(p.workDir); os.IsNotExist(err) {
-		return fmt.Errorf("插件目录不存在: %s", p.workDir)
+	for _, dir := range []string{p.work_dir, filepath.Join(p.work_dir, "bin")} {
+		if err := fileperm.SecureDir(dir); err != nil {
+			return fmt.Errorf("初始化防火墙目录失败")
+		}
 	}
-	
-	binPath := filepath.Join(p.workDir, "bin")
-	if _, err := os.Stat(binPath); os.IsNotExist(err) {
-		return fmt.Errorf("二进制文件目录不存在: %s", binPath)
+	if info, err := os.Stat(filepath.Join(p.work_dir, "data")); err != nil || !info.IsDir() {
+		return fmt.Errorf("找不到防火墙数据目录")
 	}
-	
-	dataPath := filepath.Join(p.workDir, "data")
-	if _, err := os.Stat(dataPath); os.IsNotExist(err) {
-		return fmt.Errorf("数据文件目录不存在: %s", dataPath)
-	}
-	
-	geoipPath := filepath.Join(dataPath, "geoip.dat")
-	geositePath := filepath.Join(dataPath, "geosite.dat")
-	
-	if _, err := os.Stat(geoipPath); os.IsNotExist(err) {
-		logger.Warn("GeoIP 数据文件不存在: %s（地理位置拦截将不可用）", geoipPath)
-	}
-	
-	if _, err := os.Stat(geositePath); os.IsNotExist(err) {
-		logger.Warn("GeoSite 数据文件不存在: %s（域名匹配将不可用）", geositePath)
-	}
-	
 	if err := db.DB.AutoMigrate(&models.FirewallConfig{}); err != nil {
-		return fmt.Errorf("数据库迁移失败: %v", err)
+		return fmt.Errorf("防火墙配置迁移失败")
 	}
-	
-	if err := p.loadConfig(); err != nil {
-		return fmt.Errorf("加载配置失败: %v", err)
+	if _, err := load_config(true); err != nil {
+		return err
 	}
-	
-	p.processManager = NewProcessManager(p.workDir)
-	p.nftablesManager = NewNFTablesManager(100)
-	p.ruleGenerator = NewRuleGeneratorV3(p.config)
-	
-	if err := p.nftablesManager.CheckNFQueueSupport(); err != nil {
-		return fmt.Errorf("NFQueue 支持检查失败: %v", err)
-	}
-	
-	logger.OK("OpenGFW 插件初始化完成")
-	return nil
+	p.process_manager = NewProcessManager(p.work_dir)
+	p.nftables_manager = NewNFTablesManager(100)
+	return p.nftables_manager.CheckNFQueueSupport()
 }
 
 func (p *OpenGFWPlugin) Start() error {
-	if !p.config.Enabled {
-		logger.Info("OpenGFW 插件已禁用，跳过启动")
-		return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	config, err := load_config(false)
+	if err != nil || !config.Enabled {
+		return err
 	}
-	
-	logger.Info("启动 OpenGFW 插件...")
-	
-	if err := p.generateFiles(); err != nil {
-		return fmt.Errorf("生成配置文件失败: %v", err)
+	return p.start(config)
+}
+
+func (p *OpenGFWPlugin) start(config models.FirewallConfig) error {
+	if err := p.generate_files(config); err != nil {
+		return err
 	}
-	
-	if err := p.nftablesManager.Setup(); err != nil {
-		return fmt.Errorf("设置 nftables 失败: %v", err)
+	if err := p.nftables_manager.Setup(); err != nil {
+		return fmt.Errorf("设置防火墙转发规则失败")
 	}
-	
-	if err := p.processManager.Start(); err != nil {
-		p.nftablesManager.Remove()
-		return fmt.Errorf("启动 OpenGFW 进程失败: %v", err)
+	if err := p.process_manager.Start(); err != nil {
+		return errors.Join(err, p.nftables_manager.Remove())
 	}
-	
-	logger.OK("OpenGFW 插件已启动")
 	return nil
 }
 
 func (p *OpenGFWPlugin) Stop() error {
-	logger.Info("停止 OpenGFW 插件...")
-	
-	if err := p.processManager.Stop(); err != nil {
-		logger.Warn("停止 OpenGFW 进程失败: %v", err)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stop()
+}
+
+func (p *OpenGFWPlugin) stop() error {
+	if err := p.process_manager.Stop(); err != nil {
+		return err
 	}
-	
-	if err := p.nftablesManager.Remove(); err != nil {
-		logger.Warn("移除 nftables 规则失败: %v", err)
+	if err := p.nftables_manager.Remove(); err != nil {
+		return fmt.Errorf("移除防火墙转发规则失败")
 	}
-	
-	logger.OK("OpenGFW 插件已停止")
 	return nil
+}
+
+func (p *OpenGFWPlugin) set_enabled(enabled bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	config, err := load_config(false)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		err = p.start(config)
+	} else {
+		err = p.stop()
+	}
+	if err != nil {
+		return err
+	}
+	if db.DB.Model(&config).Update("enabled", enabled).Error != nil {
+		return fmt.Errorf("记录防火墙开关失败")
+	}
+	return nil
+}
+
+func (p *OpenGFWPlugin) restart() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.process_manager.Restart()
 }
 
 func (p *OpenGFWPlugin) RegisterRoutes(r *gin.Engine) {
 	api := NewAPIHandlerV2(p)
-	
-	adminAPI := r.Group("/api/admin/firewall")
-	adminAPI.Use(middleware.AdminAuth())
-	{
-		adminAPI.GET("/config", api.GetConfig)
-		adminAPI.PUT("/config", api.UpdateConfig)
-		adminAPI.POST("/apply", api.ApplyConfig)
-		adminAPI.GET("/status", api.GetStatus)
-		adminAPI.POST("/start", api.StartService)
-		adminAPI.POST("/stop", api.StopService)
-		adminAPI.POST("/restart", api.RestartService)
-		adminAPI.GET("/logs", api.GetLogs)
-		adminAPI.DELETE("/logs", api.ClearLogs)
-	}
+	admin := r.Group("/api/admin/firewall", middleware.AdminAuth())
+	admin.GET("/config", api.GetConfig)
+	admin.PUT("/config", api.UpdateConfig)
+	admin.POST("/apply", api.ApplyConfig)
+	admin.GET("/status", api.GetStatus)
+	admin.POST("/start", api.StartService)
+	admin.POST("/stop", api.StopService)
+	admin.POST("/restart", api.RestartService)
+	admin.GET("/logs", api.GetLogs)
+	admin.DELETE("/logs", api.ClearLogs)
 }
 
 func (p *OpenGFWPlugin) RegisterHooks(h *plugin.HookManager) {
 }
 
-func (p *OpenGFWPlugin) loadConfig() error {
+func load_config(create_default bool) (models.FirewallConfig, error) {
 	var config models.FirewallConfig
-
-	result := db.DB.First(&config)
-	if result.Error != nil {
-		config = models.FirewallConfig{
-			Enabled: false,
-		}
-
-		if err := db.DB.Create(&config).Error; err != nil {
-			return fmt.Errorf("创建默认配置失败: %v", err)
-		}
-
-		logger.Info("已创建默认防火墙配置")
+	err := db.DB.First(&config).Error
+	if create_default && errors.Is(err, gorm.ErrRecordNotFound) {
+		err = db.DB.Create(&config).Error
 	}
+	if err != nil {
+		return config, fmt.Errorf("读取防火墙配置失败")
+	}
+	return config, nil
+}
 
-	p.config = &config
+func (p *OpenGFWPlugin) generate_files(config models.FirewallConfig) error {
+	rules := config.Rules
+	if _, err := validate_rules(rules); err != nil {
+		return err
+	}
+	if empty_rules(rules) {
+		rules = "[]"
+	}
+	work_dir, err := filepath.Abs(p.work_dir)
+	if err != nil {
+		return fmt.Errorf("读取防火墙目录失败")
+	}
+	rules_path := filepath.Join(work_dir, "rules.yaml")
+	config_data := fmt.Sprintf(FIREWALL_CONFIG,
+		strconv.Quote(rules_path),
+		strconv.Quote(filepath.Join(work_dir, "data", "geoip.dat")),
+		strconv.Quote(filepath.Join(work_dir, "data", "geosite.dat")),
+	)
+	if err := fileperm.WritePrivateFile(rules_path, []byte(rules)); err != nil {
+		return fmt.Errorf("写入防火墙规则文件失败")
+	}
+	if err := fileperm.WritePrivateFile(filepath.Join(work_dir, "config.yaml"), []byte(config_data)); err != nil {
+		return fmt.Errorf("写入防火墙配置文件失败")
+	}
 	return nil
 }
 
-func (p *OpenGFWPlugin) generateFiles() error {
-	if err := p.loadConfig(); err != nil {
+func (p *OpenGFWPlugin) ApplyConfig() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	config, err := load_config(false)
+	if err != nil {
 		return err
 	}
-	
-	p.ruleGenerator = NewRuleGeneratorV3(p.config)
-	
-	rulesContent, err := p.ruleGenerator.Generate()
-	if err != nil {
-		return fmt.Errorf("生成规则失败: %v", err)
+	if err := p.generate_files(config); err != nil {
+		return err
 	}
-	
-	rulesPath := filepath.Join(p.workDir, "rules.yaml")
-	if err := os.WriteFile(rulesPath, []byte(rulesContent), 0644); err != nil {
-		return fmt.Errorf("写入规则文件失败: %v", err)
+	if err := p.process_manager.reload_if_running(); err != nil {
+		return err
 	}
-	
-	logger.Info("规则文件已生成: %s", rulesPath)
+	result := db.DB.Model(&config).Update("last_applied", time.Now())
+	if result.Error != nil || result.RowsAffected != 1 {
+		return fmt.Errorf("记录防火墙配置应用时间失败")
+	}
+	return nil
+}
 
-	dataDir := filepath.Join(p.workDir, "data")
-	geoipPath := filepath.Join(dataDir, "geoip.dat")
-	geositePath := filepath.Join(dataDir, "geosite.dat")
-	
-	absGeoipPath, _ := filepath.Abs(geoipPath)
-	absGeositePath, _ := filepath.Abs(geositePath)
-	geoipPath = absGeoipPath
-	geositePath = absGeositePath
-	
-	configContent := fmt.Sprintf(`log:
+const FIREWALL_CONFIG = `log:
   level: info
 
 io:
@@ -231,32 +237,4 @@ geosite:
   geosite:
     path: %s
     format: v2ray
-`,
-		rulesPath,
-		geoipPath,
-		geositePath,
-	)
-	
-	configPath := filepath.Join(p.workDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		return fmt.Errorf("写入配置文件失败: %v", err)
-	}
-	
-	logger.Info("配置文件已生成: %s", configPath)
-	return nil
-}
-
-func (p *OpenGFWPlugin) ApplyConfig() error {
-	if err := p.generateFiles(); err != nil {
-		return fmt.Errorf("生成配置文件失败: %v", err)
-	}
-	
-	if p.processManager.IsRunning() {
-		if err := p.processManager.Reload(); err != nil {
-			return fmt.Errorf("热重载失败: %v", err)
-		}
-	}
-	
-	logger.OK("配置已应用")
-	return nil
-}
+`
