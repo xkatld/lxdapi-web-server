@@ -3,63 +3,43 @@ package nginx
 import (
 	"bytes"
 	"crypto/rand"
-	"net"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
-	"lxdapi/models"
-	"lxdapi/pkg/logger"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"text/template"
 	"time"
+	"unicode"
+
+	"lxdapi/models"
+	"lxdapi/pkg/fileperm"
+	"lxdapi/pkg/logger"
 )
 
 type ConfigGenerator struct {
-	confDir  string
-	sitesDir string
-	sslDir   string
-	template *template.Template
+	sites_dir string
+	ssl_dir   string
+	template  *template.Template
 }
 
-func NewConfigGenerator(confDir, sitesDir, sslDir string) *ConfigGenerator {
-	tmplPath := filepath.Join(filepath.Dir(confDir), "nginx-default.tmpl")
-	tmpl, err := template.ParseFiles(tmplPath)
+func NewConfigGenerator(conf_dir, sites_dir, ssl_dir string) *ConfigGenerator {
+	tmpl_path := filepath.Join(filepath.Dir(conf_dir), "nginx-default.tmpl")
+	tmpl, err := template.ParseFiles(tmpl_path)
 	if err != nil {
-		logger.Error("加载模板失败: %v", err)
+		logger.Error("加载反向代理模板失败: %v", err)
 		return nil
 	}
-	
-	return &ConfigGenerator{
-		confDir:  confDir,
-		sitesDir: sitesDir,
-		sslDir:   sslDir,
-		template: tmpl,
-	}
+	return &ConfigGenerator{sites_dir: sites_dir, ssl_dir: ssl_dir, template: tmpl}
 }
 
-func (g *ConfigGenerator) Generate(config *models.NginxConfig, proxies []models.ReverseProxy) error {
-	if err := g.cleanupOldConfigs(); err != nil {
-		logger.Warn("清理旧配置失败: %v", err)
-	}
-	
-	for _, proxy := range proxies {
-		if err := g.generateProxyConfig(&proxy); err != nil {
-			logger.Error("生成反向代理配置失败 [%s]: %v", proxy.Domain, err)
-			continue
-		}
-	}
-	
-	return nil
-}
-
-type TemplateData struct {
-	GeneratedAt   string
-	ContainerName string
+type SiteConfig struct {
 	Domain        string
 	ContainerIP   string
 	ContainerPort int
@@ -69,144 +49,171 @@ type TemplateData struct {
 	IPv6Enabled   bool
 }
 
-func (g *ConfigGenerator) generateProxyConfig(proxy *models.ReverseProxy) error {
-	if err := validateDomain(proxy.Domain); err != nil {
-		return err
-	}
-	if err := validateTargetIP(proxy.TargetIP); err != nil {
-		return err
-	}
-	if err := validateTargetPort(proxy.TargetPort); err != nil {
-		return err
-	}
+func (g *ConfigGenerator) Generate(config *models.NginxConfig, proxies []models.ReverseProxy) error {
+	_, err := g.generate(config, proxies)
+	return err
+}
 
-	safeDomain := sanitizeDomain(proxy.Domain)
-	if safeDomain == "" || strings.Contains(safeDomain, "..") {
-		return fmt.Errorf("域名包含非法路径字符")
+func (g *ConfigGenerator) generate(config *models.NginxConfig, proxies []models.ReverseProxy) (func() error, error) {
+	sites := make(map[string][]byte, len(proxies))
+	ipv6 := has_ipv6()
+	for i := range proxies {
+		proxy := &proxies[i]
+		if err := validate_proxy(proxy); err != nil {
+			return nil, fmt.Errorf("规则编号 %d 校验失败: %w", proxy.ID, err)
+		}
+		if err := check_restrictions(*config, *proxy); err != nil {
+			return nil, fmt.Errorf("规则编号 %d 不符合访问限制: %w", proxy.ID, err)
+		}
+		path := filepath.Join(g.sites_dir, proxy.Domain+".conf")
+		if _, exists := sites[path]; exists {
+			return nil, fmt.Errorf("反向代理域名重复")
+		}
+		sites[path] = nil
 	}
-
-	var certPath, keyPath string
-	var sslEnabled bool
-	
-	if proxy.Protocol == "https" && proxy.EnableSSL {
-		sslEnabled = true
-		sslBase, err := filepath.Abs(g.sslDir)
+	files := make(map[string][]byte, len(proxies))
+	for _, proxy := range proxies {
+		config_data, err := g.render_proxy(proxy, ipv6, files)
 		if err != nil {
-			return fmt.Errorf("解析SSL目录失败: %v", err)
+			return nil, fmt.Errorf("规则编号 %d 生成失败: %w", proxy.ID, err)
 		}
-		sslBase = filepath.Clean(sslBase)
-		certPath = filepath.Clean(filepath.Join(sslBase, fmt.Sprintf("%s.crt", safeDomain)))
-		keyPath = filepath.Clean(filepath.Join(sslBase, fmt.Sprintf("%s.key", safeDomain)))
-		if !isPathWithinDir(certPath, sslBase) || !isPathWithinDir(keyPath, sslBase) {
-			return fmt.Errorf("证书路径超出允许范围")
-		}
-		
-		if proxy.SSLCert != "" && proxy.SSLKey != "" {
-			if err := os.WriteFile(certPath, []byte(proxy.SSLCert), 0644); err != nil {
-				return fmt.Errorf("写入SSL证书失败: %v", err)
-			}
-			if err := os.WriteFile(keyPath, []byte(proxy.SSLKey), 0600); err != nil {
-				return fmt.Errorf("写入SSL密钥失败: %v", err)
-			}
-		} else {
-			if err := g.generateSelfSignedCert(proxy.Domain, certPath, keyPath); err != nil {
-				return fmt.Errorf("生成自签名证书失败: %v", err)
-			}
-		}
+		sites[filepath.Join(g.sites_dir, proxy.Domain+".conf")] = config_data
 	}
-	
-	ipv6Enabled := g.hasIPv6()
-	data := TemplateData{
-		GeneratedAt:   time.Now().Format(time.RFC3339),
-		ContainerName: proxy.ContainerName,
-		Domain:        proxy.Domain,
-		ContainerIP:   proxy.TargetIP,
-		ContainerPort: proxy.TargetPort,
-		SSLEnabled:    sslEnabled,
-		SSLCertPath:   certPath,
-		SSLKeyPath:    keyPath,
-		IPv6Enabled:   ipv6Enabled,
+	for path, data := range sites {
+		files[path] = data
 	}
-	
-	var buf bytes.Buffer
-	if err := g.template.Execute(&buf, data); err != nil {
-		return fmt.Errorf("生成配置失败: %v", err)
-	}
-	config := buf.String()
-	
-	sitesBase, err := filepath.Abs(g.sitesDir)
+	old_sites, err := filepath.Glob(filepath.Join(g.sites_dir, "*.conf"))
 	if err != nil {
-		return fmt.Errorf("解析站点配置目录失败: %v", err)
+		return nil, err
 	}
-	sitesBase = filepath.Clean(sitesBase)
-	configPath := filepath.Clean(filepath.Join(sitesBase, fmt.Sprintf("%s.conf", safeDomain)))
-	if !isPathWithinDir(configPath, sitesBase) {
-		return fmt.Errorf("配置文件路径超出允许范围")
+	for _, path := range old_sites {
+		if _, exists := sites[path]; !exists {
+			files[path] = nil
+		}
 	}
-	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
-		return fmt.Errorf("写入配置文件失败: %v", err)
-	}
-	
-	logger.Info("已生成反向代理配置: %s -> %s:%d", proxy.Domain, proxy.TargetIP, proxy.TargetPort)
-	return nil
+	return replace_proxy_files(files)
 }
 
-func (g *ConfigGenerator) generateSelfSignedCert(domain, certPath, keyPath string) error {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return fmt.Errorf("生成私钥失败: %v", err)
+func replace_proxy_files(files map[string][]byte) (func() error, error) {
+	originals := make(map[string][]byte, len(files))
+	for path := range files {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("反向代理配置文件类型无效")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		originals[path] = data
 	}
-	
-	serialNumber, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	template := x509.Certificate{
-		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			Organization: []string{"lxdapi"},
-			CommonName:   domain,
-		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().AddDate(10, 0, 0), // 10年有效期
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		DNSNames:              []string{domain},
+	var changed []string
+	restore := func() error {
+		var combined error
+		for _, path := range changed {
+			combined = errors.Join(combined, write_proxy_file(path, originals[path]))
+		}
+		return combined
 	}
-	
-	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &privateKey.PublicKey, privateKey)
-	if err != nil {
-		return fmt.Errorf("生成证书失败: %v", err)
+	for path, data := range files {
+		if err := write_proxy_file(path, data); err != nil {
+			return nil, errors.Join(fmt.Errorf("写入反向代理配置失败: %w", err), restore())
+		}
+		changed = append(changed, path)
 	}
-	
-	certFile, err := os.Create(certPath)
-	if err != nil {
-		return fmt.Errorf("创建证书文件失败: %v", err)
-	}
-	defer certFile.Close()
-	
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: certDER}); err != nil {
-		return fmt.Errorf("编码证书失败: %v", err)
-	}
-	
-	keyFile, err := os.Create(keyPath)
-	if err != nil {
-		return fmt.Errorf("创建密钥文件失败: %v", err)
-	}
-	defer keyFile.Close()
-	
-	privateKeyBytes := x509.MarshalPKCS1PrivateKey(privateKey)
-	if err := pem.Encode(keyFile, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: privateKeyBytes}); err != nil {
-		return fmt.Errorf("编码私钥失败: %v", err)
-	}
-	
-	if err := os.Chmod(keyPath, 0600); err != nil {
-		return fmt.Errorf("设置私钥权限失败: %v", err)
-	}
-	
-	logger.Info("已为 %s 生成自签名证书（10年有效期）", domain)
-	return nil
+	return restore, nil
 }
 
-func (g *ConfigGenerator) hasIPv6() bool {
+func write_proxy_file(path string, data []byte) error {
+	if data != nil {
+		return fileperm.WritePrivateFile(path, data)
+	}
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (g *ConfigGenerator) render_proxy(proxy models.ReverseProxy, ipv6 bool, files map[string][]byte) ([]byte, error) {
+	data := SiteConfig{
+		Domain: proxy.Domain, ContainerIP: proxy.TargetIP, ContainerPort: proxy.TargetPort,
+		SSLEnabled: proxy.EnableSSL, IPv6Enabled: ipv6,
+	}
+	if strings.Contains(data.ContainerIP, ":") {
+		data.ContainerIP = "[" + data.ContainerIP + "]"
+	}
+	if data.SSLEnabled {
+		cert_path := filepath.Join(g.ssl_dir, proxy.Domain+".crt")
+		key_path := filepath.Join(g.ssl_dir, proxy.Domain+".key")
+		var err error
+		data.SSLCertPath, err = nginx_path(cert_path)
+		if err != nil {
+			return nil, err
+		}
+		data.SSLKeyPath, err = nginx_path(key_path)
+		if err != nil {
+			return nil, err
+		}
+		cert, key := []byte(proxy.SSLCert), []byte(proxy.SSLKey)
+		if len(cert) == 0 && len(key) == 0 {
+			cert, key, err = self_signed_pair(proxy.Domain)
+			if err != nil {
+				return nil, fmt.Errorf("生成自签名证书失败: %w", err)
+			}
+		}
+		files[key_path] = key
+		files[cert_path] = cert
+	}
+	var out bytes.Buffer
+	if err := g.template.Execute(&out, data); err != nil {
+		return nil, fmt.Errorf("渲染反向代理配置失败: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+func nginx_path(path string) (string, error) {
+	abs_path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(abs_path, "$\\\"") || strings.IndexFunc(abs_path, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("反向代理配置路径无效")
+	}
+	return "\"" + abs_path + "\"", nil
+}
+
+func self_signed_pair(domain string) ([]byte, []byte, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, nil, err
+	}
+	now := time.Now()
+	cert := x509.Certificate{
+		SerialNumber: serial, Subject: pkix.Name{CommonName: domain},
+		NotBefore: now, NotAfter: now.AddDate(10, 0, 0), DNSNames: []string{domain},
+		KeyUsage:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &cert, &cert, &key.PublicKey, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), nil
+}
+
+func has_ipv6() bool {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return false
@@ -220,11 +227,7 @@ func (g *ConfigGenerator) hasIPv6() bool {
 			continue
 		}
 		for _, addr := range addrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			if ipNet.IP.IsGlobalUnicast() && len(ipNet.IP) == net.IPv6len {
+			if subnet, ok := addr.(*net.IPNet); ok && subnet.IP.To4() == nil && subnet.IP.IsGlobalUnicast() {
 				return true
 			}
 		}
@@ -232,43 +235,18 @@ func (g *ConfigGenerator) hasIPv6() bool {
 	return false
 }
 
-func (g *ConfigGenerator) cleanupOldConfigs() error {
-	files, err := filepath.Glob(filepath.Join(g.sitesDir, "*.conf"))
+func (g *ConfigGenerator) cleanup_old_configs(keep map[string][]byte) error {
+	files, err := filepath.Glob(filepath.Join(g.sites_dir, "*.conf"))
 	if err != nil {
 		return err
 	}
-	
-	for _, file := range files {
-		if err := os.Remove(file); err != nil {
-			logger.Warn("删除旧配置失败 %s: %v", file, err)
+	for _, path := range files {
+		if _, exists := keep[path]; exists {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清理旧代理配置失败: %w", err)
 		}
 	}
-	
 	return nil
-}
-
-func isPathWithinDir(targetPath, baseDir string) bool {
-	rel, err := filepath.Rel(baseDir, targetPath)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
-}
-
-func sanitizeDomain(domain string) string {
-	domain = strings.TrimSpace(domain)
-	domain = strings.ReplaceAll(domain, "..", "_")
-	replacer := strings.NewReplacer(
-		":", "_",
-		"/", "_",
-		"\\", "_",
-		" ", "_",
-		"\t", "_",
-		"\r", "_",
-		"\n", "_",
-		";", "_",
-		"{", "_",
-		"}", "_",
-	)
-	return replacer.Replace(domain)
 }
