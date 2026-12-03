@@ -19,12 +19,25 @@ SERVICE_NAME="lxdapi"
 UPDATED_FILES=()
 
 check_environment() {
+    local tool
     info "检测运行环境..."
-    
+
+    if (( EUID != 0 )); then
+        err "请以管理员权限运行更新脚本"
+    fi
     if [ ! -d "$INSTALL_DIR" ]; then
         err "未检测到 lxdapi 安装目录: $INSTALL_DIR"
     fi
-    
+    if [ ! -f "$CONFIG_FILE" ]; then
+        err "未找到配置文件: $CONFIG_FILE"
+    fi
+    for tool in tar awk install systemctl; do
+        command -v "$tool" >/dev/null 2>&1 || err "缺少必要命令: $tool"
+    done
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        err "缺少下载工具，请安装 curl 或 wget"
+    fi
+
     ok "环境检测通过"
 }
 
@@ -55,35 +68,70 @@ get_current_version() {
     info "当前版本: $CURRENT_VERSION"
 }
 
+read_choice() {
+    local answer
+
+    if [[ -c /dev/tty ]] && {
+        printf '%s [%s]: ' "$2" "$3" >&3
+        IFS= read -r answer <&3
+    } 2>/dev/null 3<>/dev/tty; then
+        printf -v "$1" '%s' "${answer:-$3}"
+    else
+        info "无法从控制终端读取输入，$2 使用默认值: $3"
+        printf -v "$1" '%s' "$3"
+    fi
+}
+
+valid_version() {
+    [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && "$1" != *..* ]]
+}
+
 get_latest_version() {
+    local download_source api_url release_response
     info "获取最新版本..."
-    
+
     while true; do
-        read -rp "$(echo -e "${GREEN}请选择下载源 github/gitee [github]: ${NC}")" download_source
-        download_source=${download_source:-github}
+        read_choice download_source "请选择下载源 github/gitee" github
         if [[ "$download_source" =~ ^(github|gitee)$ ]]; then
             break
         else
             warn "请输入 github 或 gitee"
         fi
     done
-    
+
     if [[ "$download_source" == "github" ]]; then
-        LATEST_VERSION=$(curl -s https://api.github.com/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+        api_url="https://api.github.com/repos/xkatld/lxdapi-web-server/releases/latest"
         BASE_URL="https://github.com/xkatld/lxdapi-web-server/releases/download"
     else
-        LATEST_VERSION=$(curl -s https://gitee.com/api/v5/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+        api_url="https://gitee.com/api/v5/repos/xkatld/lxdapi-web-server/releases/latest"
         BASE_URL="https://gitee.com/xkatld/lxdapi-web-server/releases/download"
     fi
-    
-    if [ -z "$LATEST_VERSION" ]; then
-        err "无法获取最新版本信息，请检查网络连接"
+
+    if command -v curl >/dev/null 2>&1; then
+        release_response=$(curl -fS -s --connect-timeout 10 --max-time 30 "$api_url") || err "查询 $download_source 最新版本失败，请检查网络连接或接口状态"
+    else
+        release_response=$(wget -nv --timeout=10 --tries=1 -O - "$api_url") || err "查询 $download_source 最新版本失败，请检查网络连接或接口状态"
     fi
-    
+    LATEST_VERSION=$(awk 'match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"/) {
+        tag = substr($0, RSTART, RLENGTH)
+        sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag)
+        sub(/"$/, "", tag)
+        print tag
+        exit
+    }' <<< "$release_response")
+    valid_version "$LATEST_VERSION" || err "$download_source 接口未返回有效的最新版本号"
+
     info "最新版本: $LATEST_VERSION"
-    read -rp "$(echo -e "${GREEN}请输入更新版本 [$LATEST_VERSION]: ${NC}")" UPDATE_VERSION
-    UPDATE_VERSION=${UPDATE_VERSION:-$LATEST_VERSION}
+    read_choice UPDATE_VERSION "请输入更新版本" "$LATEST_VERSION"
+    valid_version "$UPDATE_VERSION" || err "版本号须以字母或数字开头，仅允许字母、数字、点、下划线、加号和连字符，且不得包含连续两个点"
     ok "更新版本: $UPDATE_VERSION"
+}
+
+service_unit_exists() {
+    local load_state
+
+    load_state=$(systemctl show --property=LoadState --value "$SERVICE_NAME.service" 2>/dev/null) &&
+        [[ -n "$load_state" && "$load_state" != not-found ]]
 }
 
 stop_service() {
@@ -121,7 +169,7 @@ backup_files() {
     BACKUP_PATH="$BACKUP_DIR/$BACKUP_TIME"
     mkdir -p "$BACKUP_DIR" && mkdir "$BACKUP_PATH" || return 1
     
-    cp "$CONFIG_FILE" "$BACKUP_PATH/config.yaml" || return 1
+    cp -p "$CONFIG_FILE" "$BACKUP_PATH/config.yaml" || return 1
     ok "配置文件已备份到: $BACKUP_PATH/config.yaml"
     
     if [[ -f "$INSTALL_DIR/lxdapi-$ARCH" || -L "$INSTALL_DIR/lxdapi-$ARCH" ]]; then
@@ -181,23 +229,30 @@ update_files() {
 }
 
 download_latest() {
-    local download_url temp_dir release_dir
+    local download_url temp_dir release_dir package_file
+    local -a download_command
     info "下载版本 $UPDATE_VERSION..."
     
     download_url="${BASE_URL}/${UPDATE_VERSION}/lxdapi-linux-${ARCH}.tar.gz"
     info "下载地址: $download_url"
     temp_dir=$(mktemp -d) || return 1
     release_dir="$temp_dir/release"
-    
-    if ! wget -q --show-progress -O "$temp_dir/package.tar.gz" "$download_url" 2>&1; then
+    package_file="$temp_dir/package.tar.gz"
+
+    if command -v wget >/dev/null 2>&1; then
+        download_command=(wget -nv --show-progress --timeout=30 --tries=1 -O)
+    else
+        download_command=(curl -fSL --connect-timeout 10 --max-time 600 -o)
+    fi
+    if ! "${download_command[@]}" "$package_file" "$download_url"; then
         rm -rf -- "$temp_dir"
-        warn "下载失败"
+        warn "发布包下载失败，请检查网络连接及版本发布地址: $download_url"
         return 1
     fi
     ok "下载完成"
     
     info "解压文件..."
-    if ! mkdir "$release_dir" || ! tar -xzf "$temp_dir/package.tar.gz" -C "$release_dir" --strip-components=1; then
+    if ! mkdir "$release_dir" || ! tar -xzf "$package_file" -C "$release_dir" --strip-components=1; then
         rm -rf -- "$temp_dir"
         warn "解压失败"
         return 1
@@ -428,15 +483,25 @@ rollback() {
         restore_failed=1
     done
 
+    if ! cp -pT -- "$BACKUP_PATH/config.yaml" "$CONFIG_FILE"; then
+        warn "配置文件回滚失败: $CONFIG_FILE"
+        restore_failed=1
+    fi
     if [ "$restore_failed" -ne 0 ]; then
         err "回滚失败，请检查备份目录: $BACKUP_PATH"
     fi
-    
-    systemctl start "$SERVICE_NAME" || err "回滚后服务启动失败"
-    ok "回滚完成"
+
+    ok "文件回滚完成，已还原配置文件"
+    if service_unit_exists; then
+        systemctl restart "$SERVICE_NAME" || err "文件已回滚，但服务重启失败"
+        ok "回滚后服务已重启"
+    else
+        warn "未检测到 $SERVICE_NAME 服务单元，已跳过重启"
+    fi
 }
 
 main() {
+    local confirm
     echo
     echo "========================================"
     echo "        LXDAPI 更新脚本"
@@ -450,8 +515,7 @@ main() {
     get_latest_version
     
     echo
-    read -rp "$(echo -e "${GREEN}确认更新? (y/n) [y]: ${NC}")" confirm
-    confirm=${confirm:-y}
+    read_choice confirm "确认更新 y/n" y
     
     if [[ ! "$confirm" =~ ^[yY]$ ]]; then
         info "已取消更新"
@@ -471,7 +535,9 @@ main() {
             show_result
             return 0
         fi
-        systemctl stop "$SERVICE_NAME" || err "无法停止 $SERVICE_NAME 服务以执行回滚"
+        if systemctl is-active --quiet "$SERVICE_NAME" || service_unit_exists; then
+            systemctl stop "$SERVICE_NAME" || warn "停止 $SERVICE_NAME 服务失败，继续回滚文件"
+        fi
     fi
     rollback
     exit 1

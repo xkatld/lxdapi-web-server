@@ -12,7 +12,10 @@ REGEX=("debian|astra" "ubuntu")
 RELEASE=("Debian" "Ubuntu")
 CMD=("$(grep -i pretty_name /etc/os-release 2>/dev/null | cut -d \" -f2)" "$(lsb_release -sd 2>/dev/null)")
 SYS="${CMD[0]}"
-[[ -n $SYS ]] || exit 1
+if [[ -z $SYS ]]; then
+    printf '%s\n' '错误：无法获取操作系统信息，请检查 /etc/os-release 中的 PRETTY_NAME。' >&2
+    exit 1
+fi
 
 for ((int = 0; int < ${#REGEX[@]}; int++)); do
     if [[ $(echo "$SYS" | tr '[:upper:]' '[:lower:]') =~ ${REGEX[int]} ]]; then
