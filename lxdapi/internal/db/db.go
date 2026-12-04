@@ -104,6 +104,7 @@ func open_database(cfg core.DatabaseConfig) (*sql.DB, gorm.Dialector, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		params.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
 		conn := stdlib.OpenDB(*params)
 		return conn, postgres.New(postgres.Config{Conn: conn}), nil
 	default:
