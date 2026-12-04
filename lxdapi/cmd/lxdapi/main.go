@@ -4,6 +4,7 @@ import (
 	"context"
 	cryptotls "crypto/tls"
 	"embed"
+	"errors"
 	"fmt"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
@@ -43,6 +44,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 //go:embed templates static
@@ -188,6 +190,7 @@ func main() {
 	})
 	r.Use(sessions.Sessions("lxdapi_session", store))
 	r.Use(middleware.BrandMiddleware())
+	r.Use(middleware.BodyLimit(middleware.DEFAULT_MAX_BODY_BYTES))
 
 	tmpl := template.New("").Funcs(template.FuncMap{})
 
@@ -279,7 +282,7 @@ func main() {
 	r.GET("/admin/login", handlers.AdminLogin)
 	if cfg.Admin.Enabled {
 		r.GET("/api/admin/captcha", admin.GetCaptcha)
-		r.POST("/api/admin/login", admin.Login)
+		r.POST("/api/admin/login", middleware.BodyLimit(middleware.AUTH_MAX_BODY_BYTES), admin.Login)
 	}
 
 	adminPages := r.Group("/admin")
@@ -306,12 +309,12 @@ func main() {
 		adminPages.GET("/storage-pools", handlers.AdminStoragePools)
 	}
 
-	r.POST("/api/admin/logout", admin.Logout)
+	r.POST("/api/admin/logout", middleware.BodyLimit(middleware.AUTH_MAX_BODY_BYTES), admin.Logout)
 	r.GET("/admin/logout", handlers.AdminLogout)
 
 	r.GET("/api/user/captcha", user.GetCaptcha)
-	r.POST("/api/user/login", user.Login)
-	r.POST("/api/user/logout", user.Logout)
+	r.POST("/api/user/login", middleware.BodyLimit(middleware.AUTH_MAX_BODY_BYTES), user.Login)
+	r.POST("/api/user/logout", middleware.BodyLimit(middleware.AUTH_MAX_BODY_BYTES), user.Logout)
 
 	r.GET("/user/login", handlers.UserLogin)
 
@@ -327,6 +330,7 @@ func main() {
 	r.GET("/container/dashboard", handlers.ContainerDashboard)
 
 	systemAPI := r.Group("/api/system")
+	systemAPI.Use(middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
 	systemAPI.Use(middleware.SystemAuth())
 	{
 		systemAPI.POST("/containers", system.CreateContainer)
@@ -362,6 +366,7 @@ func main() {
 	r.GET("/api/port-range/config", admin.GetPortRangeConfig)
 
 	adminAPI := r.Group("/api/admin")
+	adminAPI.Use(middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
 	adminAPI.Use(middleware.AdminAuth())
 	{
 		adminAPI.GET("/dashboard", admin.GetDashboard)
@@ -429,6 +434,7 @@ func main() {
 	}
 
 	userAPI := r.Group("/api/user")
+	userAPI.Use(middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
 	userAPI.Use(middleware.UserAuthOrBasic())
 	{
 		userAPI.GET("/info", user.GetUserInfo)
@@ -460,9 +466,10 @@ func main() {
 	r.GET("/api/public/ip-pool-settings", admin.GetIPPoolSettingsPublic)
 
 	r.GET("/api/container/captcha", container.GetCaptcha)
-	r.POST("/api/container/verify", container.VerifyAccess)
+	r.POST("/api/container/verify", middleware.BodyLimit(middleware.AUTH_MAX_BODY_BYTES), container.VerifyAccess)
 
 	containerAPI := r.Group("/api/container")
+	containerAPI.Use(middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
 	containerAPI.Use(middleware.ContainerAuth())
 	{
 		containerAPI.GET("/info", container.GetInfo)
@@ -480,14 +487,27 @@ func main() {
 	}
 
 	addr := fmt.Sprintf("%s:%d", cfg.System.Server.Host, cfg.System.Server.Port)
+	srv := new_http_server(addr, r)
 
 	if cfg.System.Server.TLS.Enabled {
-		startWithTLS(r, addr, cfg, acmePlugin)
+		start_with_tls(srv, cfg, acmePlugin)
 	} else {
 		logger.Info("服务启动 (HTTP)，监听: %s", addr)
-		if err := r.Run(addr); err != nil {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("服务启动失败: %v", err)
 		}
+	}
+}
+
+func new_http_server(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 }
 
@@ -541,15 +561,15 @@ func load_tls_certificate(cfg *core.Config, acme_plugin *acme.AcmePlugin, brand_
 	return "", "", "", fmt.Errorf("无可用证书")
 }
 
-func startWithTLS(r *gin.Engine, addr string, cfg *core.Config, acmePlugin *acme.AcmePlugin) {
+func start_with_tls(srv *http.Server, cfg *core.Config, acme_plugin *acme.AcmePlugin) {
 	brand_service := service.NewBrandService()
-	cert_source, cert_file, key_file, err := load_tls_certificate(cfg, acmePlugin, brand_service)
+	cert_source, cert_file, key_file, err := load_tls_certificate(cfg, acme_plugin, brand_service)
 	if err != nil {
 		log.Fatalf("无可用证书，无法启动HTTPS服务: %v", err)
 	}
 
 	service.SetTLSFallbackReload(func() error {
-		source, c_file, k_file, reload_err := load_tls_certificate(cfg, acmePlugin, brand_service)
+		source, c_file, k_file, reload_err := load_tls_certificate(cfg, acme_plugin, brand_service)
 		if reload_err != nil {
 			return reload_err
 		}
@@ -562,7 +582,7 @@ func startWithTLS(r *gin.Engine, addr string, cfg *core.Config, acmePlugin *acme
 	go func() {
 		for range sig_ch {
 			logger.Info("收到 SIGHUP 信号，开始热重载 TLS 证书...")
-			source, c_file, k_file, reload_err := load_tls_certificate(cfg, acmePlugin, brand_service)
+			source, c_file, k_file, reload_err := load_tls_certificate(cfg, acme_plugin, brand_service)
 			if reload_err != nil {
 				logger.Error("SIGHUP 热重载 TLS 证书失败: %v", reload_err)
 			} else {
@@ -572,18 +592,12 @@ func startWithTLS(r *gin.Engine, addr string, cfg *core.Config, acmePlugin *acme
 	}()
 
 	logger.Info("证书来源: %s", cert_source)
-	logger.Info("服务启动 (HTTPS)，监听: %s", addr)
+	logger.Info("服务启动 (HTTPS)，监听: %s", srv.Addr)
 	logger.Info("TLS证书: %s", cert_file)
 	logger.Info("TLS私钥: %s", key_file)
 
-	srv := &http.Server{
-		Addr:    addr,
-		Handler: r,
-		TLSConfig: &cryptotls.Config{
-			GetCertificate: tlsManager.GlobalCertLoader.GetCertificate,
-		},
-	}
-	if err := srv.ListenAndServeTLS("", ""); err != nil {
+	srv.TLSConfig = &cryptotls.Config{GetCertificate: tlsManager.GlobalCertLoader.GetCertificate}
+	if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("HTTPS服务器启动失败: %v", err)
 	}
 }

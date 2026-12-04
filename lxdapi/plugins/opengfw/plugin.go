@@ -129,18 +129,22 @@ func (p *OpenGFWPlugin) restart() error {
 	return p.process_manager.Restart()
 }
 
+const MAX_RULE_BODY_BYTES int64 = 6*MAX_RULE_BYTES + 1024
+
 func (p *OpenGFWPlugin) RegisterRoutes(r *gin.Engine) {
 	api := NewAPIHandlerV2(p)
 	admin := r.Group("/api/admin/firewall", middleware.AdminAuth())
-	admin.GET("/config", api.GetConfig)
-	admin.PUT("/config", api.UpdateConfig)
-	admin.POST("/apply", api.ApplyConfig)
-	admin.GET("/status", api.GetStatus)
-	admin.POST("/start", api.StartService)
-	admin.POST("/stop", api.StopService)
-	admin.POST("/restart", api.RestartService)
-	admin.GET("/logs", api.GetLogs)
-	admin.DELETE("/logs", api.ClearLogs)
+	admin.PUT("/config", middleware.BodyLimit(MAX_RULE_BODY_BYTES), api.UpdateConfig)
+
+	standard := admin.Group("", middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
+	standard.GET("/config", api.GetConfig)
+	standard.POST("/apply", api.ApplyConfig)
+	standard.GET("/status", api.GetStatus)
+	standard.POST("/start", api.StartService)
+	standard.POST("/stop", api.StopService)
+	standard.POST("/restart", api.RestartService)
+	standard.GET("/logs", api.GetLogs)
+	standard.DELETE("/logs", api.ClearLogs)
 }
 
 func (p *OpenGFWPlugin) RegisterHooks(h *plugin.HookManager) {

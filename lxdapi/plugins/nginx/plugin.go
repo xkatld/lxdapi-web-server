@@ -115,7 +115,7 @@ func (p *NginxPlugin) Stop() error {
 func (p *NginxPlugin) RegisterRoutes(r *gin.Engine) {
 	api := NewAPIHandler(p)
 
-	adminAPI := r.Group("/api/admin/nginx", middleware.AdminAuth())
+	adminAPI := r.Group("/api/admin/nginx", middleware.BodyLimit(middleware.API_MAX_BODY_BYTES), middleware.AdminAuth())
 	{
 		adminAPI.GET("/config", api.GetConfig)
 		adminAPI.PUT("/config", api.UpdateConfig)
@@ -137,6 +137,7 @@ func (p *NginxPlugin) RegisterRoutes(r *gin.Engine) {
 	}
 
 	userAPI := r.Group("/api/user/nginx")
+	userAPI.Use(middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
 	userAPI.Use(middleware.UserAuthOrBasic())
 	{
 		userAPI.GET("/proxies", api.get_proxies)
@@ -146,6 +147,7 @@ func (p *NginxPlugin) RegisterRoutes(r *gin.Engine) {
 	}
 
 	containerAPI := r.Group("/api/container/nginx")
+	containerAPI.Use(middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
 	containerAPI.Use(middleware.ContainerAuth())
 	{
 		containerAPI.GET("/proxies", api.get_proxies)

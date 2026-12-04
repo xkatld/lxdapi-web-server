@@ -2,11 +2,11 @@ package opengfw
 
 import (
 	"fmt"
-	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"lxdapi/internal/db"
+	"lxdapi/internal/middleware"
 	"lxdapi/pkg/response"
 )
 
@@ -31,7 +31,9 @@ func (h *APIHandlerV2) UpdateConfig(c *gin.Context) {
 	var req struct {
 		Rules *string `json:"rules"`
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 6*MAX_RULE_BYTES+1024)
+	if !middleware.ApplyBodyLimit(c, MAX_RULE_BODY_BYTES) {
+		return
+	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Rules == nil {
 		response.Error(c, 400, "参数错误")
 		return
