@@ -2,6 +2,14 @@
 
 set -e
 
+build_version="${1:-${LXDAPI_VERSION:-dev}}"
+if [[ ! "$build_version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$build_version" == *..* ]]; then
+    printf '%s
+' '版本号包含无效字符' >&2
+    exit 1
+fi
+link_flags="-s -w -X lxdapi/pkg/system.VERSION=$build_version"
+
 echo "开始编译 lxdapi..."
 
 if ! command -v go &> /dev/null; then
@@ -23,21 +31,21 @@ echo "准备嵌入式资源..."
 rm -rf cmd/lxdapi/templates cmd/lxdapi/static
 cp -r ../lxdweb/templates cmd/lxdapi/
 cp -r ../lxdweb/static cmd/lxdapi/
-echo "✓ 资源文件已准备"
+echo "[正确] 资源文件已准备"
 
 echo ""
 echo "编译 linux/amd64..."
 cd cmd/lxdapi
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "../../lxdapi-amd64" .
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="$link_flags" -o "../../lxdapi-amd64" .
 cd ../..
-echo "✓ lxdapi-amd64 编译完成"
+echo "[正确] lxdapi-amd64 编译完成"
 
 echo ""
 echo "编译 linux/arm64..."
 cd cmd/lxdapi
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "../../lxdapi-arm64" .
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="$link_flags" -o "../../lxdapi-arm64" .
 cd ../..
-echo "✓ lxdapi-arm64 编译完成"
+echo "[正确] lxdapi-arm64 编译完成"
 
 echo ""
 echo "编译完成！"
@@ -46,7 +54,7 @@ ls -lh lxdapi-* | awk '{print $9 " (" $5 ")"}'
 echo ""
 echo "清理临时文件..."
 rm -rf cmd/lxdapi/templates cmd/lxdapi/static
-echo "✓ 临时文件已清理"
+echo "[正确] 临时文件已清理"
 
 echo ""
 echo "开始打包..."
@@ -78,7 +86,7 @@ pack_arch() (
         chmod +x "$script"
     done
 
-    tar -czf "release/$archive" -C release "$package"
+    tar --numeric-owner --owner=0 --group=0 -czf "release/$archive" -C release "$package"
     rm -rf "$package_dir"
     echo "[正确] $archive 打包完成"
 )

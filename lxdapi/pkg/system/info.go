@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const VERSION = "v2.1.6"
+var VERSION = "dev"
 
 type SystemInfo struct {
 	Name         string `json:"name"`

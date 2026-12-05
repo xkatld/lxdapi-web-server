@@ -2,6 +2,11 @@ name: Build Binaries
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号
+        required: false
+        type: string
 
 jobs:
   build:
@@ -16,6 +21,8 @@ jobs:
           go-version: '1.26'
 
       - name: Run Build Script
+        env:
+          LXDAPI_VERSION: ${{ inputs.version || github.ref_type == 'tag' && github.ref_name || 'dev' }}
         run: |
           cd lxdapi
           chmod +x build.sh

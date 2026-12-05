@@ -192,7 +192,9 @@ func main() {
 	r.Use(middleware.BrandMiddleware())
 	r.Use(middleware.BodyLimit(middleware.DEFAULT_MAX_BODY_BYTES))
 
-	tmpl := template.New("").Funcs(template.FuncMap{})
+	tmpl := template.New("").Funcs(template.FuncMap{
+		"app_version": func() string { return sysinfo.VERSION },
+	})
 
 	templatesFS, err := fs.Sub(embeddedFiles, "templates")
 	if err != nil {
