@@ -59,7 +59,7 @@ func (p *OpenGFWPlugin) Init() error {
 		return err
 	}
 	p.process_manager = NewProcessManager(p.work_dir)
-	p.nftables_manager = NewNFTablesManager(100)
+	p.nftables_manager = NewNFTablesManager(NFT_QUEUE_NUM)
 	return p.nftables_manager.CheckNFQueueSupport()
 }
 
@@ -77,13 +77,7 @@ func (p *OpenGFWPlugin) start(config models.FirewallConfig) error {
 	if err := p.generate_files(config); err != nil {
 		return err
 	}
-	if err := p.nftables_manager.Setup(); err != nil {
-		return fmt.Errorf("设置防火墙转发规则失败")
-	}
-	if err := p.process_manager.Start(); err != nil {
-		return errors.Join(err, p.nftables_manager.Remove())
-	}
-	return nil
+	return p.process_manager.Start(p.nftables_manager)
 }
 
 func (p *OpenGFWPlugin) Stop() error {
@@ -92,14 +86,12 @@ func (p *OpenGFWPlugin) Stop() error {
 	return p.stop()
 }
 
+func (p *OpenGFWPlugin) StopRuntime() error {
+	return p.Stop()
+}
+
 func (p *OpenGFWPlugin) stop() error {
-	if err := p.process_manager.Stop(); err != nil {
-		return err
-	}
-	if err := p.nftables_manager.Remove(); err != nil {
-		return fmt.Errorf("移除防火墙转发规则失败")
-	}
-	return nil
+	return p.process_manager.stop_runtime(p.nftables_manager)
 }
 
 func (p *OpenGFWPlugin) set_enabled(enabled bool) error {
@@ -126,7 +118,14 @@ func (p *OpenGFWPlugin) set_enabled(enabled bool) error {
 func (p *OpenGFWPlugin) restart() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.process_manager.Restart()
+	config, err := load_config(false)
+	if err != nil {
+		return err
+	}
+	if err := p.generate_files(config); err != nil {
+		return err
+	}
+	return p.process_manager.Restart(p.nftables_manager)
 }
 
 const MAX_RULE_BODY_BYTES int64 = 6*MAX_RULE_BYTES + 1024
@@ -176,6 +175,7 @@ func (p *OpenGFWPlugin) generate_files(config models.FirewallConfig) error {
 	}
 	rules_path := filepath.Join(work_dir, "rules.yaml")
 	config_data := fmt.Sprintf(FIREWALL_CONFIG,
+		NFT_ENGINE_TABLE, NFT_QUEUE_NUM, NFT_MARK_ACCEPT, NFT_MARK_DROP,
 		strconv.Quote(rules_path),
 		strconv.Quote(filepath.Join(work_dir, "data", "geoip.dat")),
 		strconv.Quote(filepath.Join(work_dir, "data", "geosite.dat")),
@@ -217,7 +217,11 @@ io:
   rcvBuf: 4194304
   sndBuf: 4194304
   workers: 4
-  local: true
+  local: false
+  table: %s
+  queueNum: %d
+  connMarkAccept: %d
+  connMarkDrop: %d
 
 workers:
   count: 4

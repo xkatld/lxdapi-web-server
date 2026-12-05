@@ -51,8 +51,17 @@ import (
 var embeddedFiles embed.FS
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	ctx, stop_signals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop_signals()
+
 	if err := core.LoadConfig("configs/config.yaml"); err != nil {
-		log.Fatalf("配置加载失败: %v", err)
+		return fmt.Errorf("配置加载失败: %w", err)
 	}
 
 	cfg := core.GlobalConfig
@@ -63,7 +72,7 @@ func main() {
 	logger.Info("配置加载成功")
 
 	if err := db.Init(); err != nil {
-		log.Fatalf("数据库初始化失败: %v", err)
+		return fmt.Errorf("数据库初始化失败: %w", err)
 	}
 	logger.OK("数据库连接成功")
 
@@ -92,6 +101,7 @@ func main() {
 	}
 
 	pluginManager := plugin.InitManager()
+	defer pluginManager.StopRuntime()
 	logger.OK("插件管理器初始化成功")
 
 	if cfg.Plugins.OpenGFW == nil || cfg.Plugins.OpenGFW.Enabled {
@@ -132,10 +142,9 @@ func main() {
 	}
 
 	if err := pluginManager.StartAll(); err != nil {
-		logger.Error("插件启动失败: %v", err)
-	} else {
-		logger.OK("所有插件启动成功")
+		return err
 	}
+	logger.OK("所有插件启动成功")
 
 	containerService := service.NewContainerService()
 	ipv4Service := service.NewIPv4Service()
@@ -162,7 +171,6 @@ func main() {
 		logger.OK("任务队列初始化成功")
 	}
 
-	ctx := context.Background()
 	if traffic.GlobalMonitor != nil {
 		go traffic.GlobalMonitor.Start(ctx)
 		logger.OK("流量监控器已启动")
@@ -172,12 +180,13 @@ func main() {
 	logger.OK("自动清理任务已启动")
 
 	task.StartCacheAutoRefresh()
+	defer task.StopCacheAutoRefresh()
 	logger.OK("缓存自动刷新调度器已启动")
 
 	gin.SetMode(cfg.System.Server.Mode)
 	r := gin.Default()
 	if err := r.SetTrustedProxies(nil); err != nil {
-		log.Fatalf("配置可信代理失败: %v", err)
+		return fmt.Errorf("配置可信代理失败: %w", err)
 	}
 
 	store := cookie.NewStore([]byte(cfg.Admin.SessionSecret))
@@ -491,14 +500,48 @@ func main() {
 	addr := fmt.Sprintf("%s:%d", cfg.System.Server.Host, cfg.System.Server.Port)
 	srv := new_http_server(addr, r)
 
+	serve := srv.ListenAndServe
 	if cfg.System.Server.TLS.Enabled {
-		start_with_tls(srv, cfg, acmePlugin)
-	} else {
-		logger.Info("服务启动 (HTTP)，监听: %s", addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("服务启动失败: %v", err)
+		if ctx.Err() != nil {
+			return nil
 		}
+		stop_reload, err := prepare_tls(ctx, srv, cfg, acmePlugin)
+		if err != nil {
+			return err
+		}
+		defer stop_reload()
+		serve = func() error { return srv.ListenAndServeTLS("", "") }
+	} else {
+		logger.Info("服务启动 HTTP，监听: %s", addr)
 	}
+	return serve_until_shutdown(ctx, srv, serve)
+}
+
+func serve_until_shutdown(ctx context.Context, srv *http.Server, serve func() error) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- serve() }()
+
+	var serve_err error
+	select {
+	case serve_err = <-done:
+		if errors.Is(serve_err, http.ErrServerClosed) {
+			serve_err = nil
+		}
+	case <-ctx.Done():
+	}
+
+	shutdown_ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdown_ctx); err != nil {
+		return errors.Join(serve_err, fmt.Errorf("服务关闭失败: %w", err), srv.Close())
+	}
+	if serve_err != nil {
+		return fmt.Errorf("服务监听失败: %w", serve_err)
+	}
+	return nil
 }
 
 func new_http_server(addr string, handler http.Handler) *http.Server {
@@ -546,7 +589,11 @@ func load_tls_certificate(cfg *core.Config, acme_plugin *acme.AcmePlugin, brand_
 	}
 
 	if tls_cfg.AutoGenerate {
-		generateSelfSignedCert(cert_mgr)
+		if !cert_mgr.ValidateCertificate() {
+			if err := generate_self_signed_cert(cert_mgr); err != nil {
+				return "", "", "", err
+			}
+		}
 		if load_err := tlsManager.GlobalCertLoader.LoadFromFile(tls_cfg.CertFile, tls_cfg.KeyFile); load_err != nil {
 			logger.Error("加载自签名证书失败: %v", load_err)
 		} else {
@@ -563,11 +610,11 @@ func load_tls_certificate(cfg *core.Config, acme_plugin *acme.AcmePlugin, brand_
 	return "", "", "", fmt.Errorf("无可用证书")
 }
 
-func start_with_tls(srv *http.Server, cfg *core.Config, acme_plugin *acme.AcmePlugin) {
+func prepare_tls(ctx context.Context, srv *http.Server, cfg *core.Config, acme_plugin *acme.AcmePlugin) (func(), error) {
 	brand_service := service.NewBrandService()
 	cert_source, cert_file, key_file, err := load_tls_certificate(cfg, acme_plugin, brand_service)
 	if err != nil {
-		log.Fatalf("无可用证书，无法启动HTTPS服务: %v", err)
+		return nil, fmt.Errorf("无可用证书，无法启动 HTTPS 服务: %w", err)
 	}
 
 	service.SetTLSFallbackReload(func() error {
@@ -581,8 +628,16 @@ func start_with_tls(srv *http.Server, cfg *core.Config, acme_plugin *acme.AcmePl
 
 	sig_ch := make(chan os.Signal, 1)
 	signal.Notify(sig_ch, syscall.SIGHUP)
+	reload_ctx, cancel_reload := context.WithCancel(ctx)
+	reload_done := make(chan struct{})
 	go func() {
-		for range sig_ch {
+		defer close(reload_done)
+		for {
+			select {
+			case <-reload_ctx.Done():
+				return
+			case <-sig_ch:
+			}
 			logger.Info("收到 SIGHUP 信号，开始热重载 TLS 证书...")
 			source, c_file, k_file, reload_err := load_tls_certificate(cfg, acme_plugin, brand_service)
 			if reload_err != nil {
@@ -599,51 +654,29 @@ func start_with_tls(srv *http.Server, cfg *core.Config, acme_plugin *acme.AcmePl
 	logger.Info("TLS私钥: %s", key_file)
 
 	srv.TLSConfig = &cryptotls.Config{GetCertificate: tlsManager.GlobalCertLoader.GetCertificate}
-	if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("HTTPS服务器启动失败: %v", err)
-	}
+	return func() {
+		signal.Stop(sig_ch)
+		cancel_reload()
+		<-reload_done
+		service.SetTLSFallbackReload(nil)
+	}, nil
 }
 
-func generateSelfSignedCert(certMgr *tlsManager.CertificateManager) {
-	if !certMgr.CertificateExists() {
-		logger.Info("证书文件不存在，开始生成自签名证书...")
-		opts := tlsManager.GenerateOptions{
-			Organization:  "lxdapi",
-			Country:       "US",
-			Province:      "State",
-			Locality:      "City",
-			ServerIPs:     []string{"127.0.0.1"},
-			ServerDomains: []string{"localhost"},
-			ValidityDays:  3650,
-		}
-
-		if err := certMgr.GenerateSelfSignedCert(opts); err != nil {
-			logger.Error("生成自签名证书失败: %v", err)
-			log.Fatalf("生成自签名证书失败: %v", err)
-		}
-
-		logger.OK("自签名证书生成成功 (有效期10年)")
-	} else if !certMgr.ValidateCertificate() {
-		logger.Warn("现有证书无效或已过期，重新生成...")
-		opts := tlsManager.GenerateOptions{
-			Organization:  "lxdapi",
-			Country:       "US",
-			Province:      "State",
-			Locality:      "City",
-			ServerIPs:     []string{"127.0.0.1"},
-			ServerDomains: []string{"localhost"},
-			ValidityDays:  3650,
-		}
-
-		if err := certMgr.GenerateSelfSignedCert(opts); err != nil {
-			logger.Error("重新生成证书失败: %v", err)
-			log.Fatalf("重新生成证书失败: %v", err)
-		}
-
-		logger.OK("证书重新生成成功 (有效期10年)")
-	} else {
-		logger.OK("使用现有证书")
+func generate_self_signed_cert(cert_manager *tlsManager.CertificateManager) error {
+	opts := tlsManager.GenerateOptions{
+		Organization:  "lxdapi",
+		Country:       "US",
+		Province:      "California",
+		Locality:      "San Francisco",
+		ServerIPs:     []string{"127.0.0.1"},
+		ServerDomains: []string{"localhost"},
+		ValidityDays:  3650,
 	}
+	if err := cert_manager.GenerateSelfSignedCert(opts); err != nil {
+		return fmt.Errorf("生成自签名证书失败: %w", err)
+	}
+	logger.OK("自签名证书生成成功")
+	return nil
 }
 
 func isPlaceholderOrWeakSecret(val string) bool {

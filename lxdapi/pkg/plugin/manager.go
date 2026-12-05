@@ -2,9 +2,10 @@ package plugin
 
 import (
 	"fmt"
+	"sync"
+
 	"github.com/gin-gonic/gin"
 	"lxdapi/pkg/logger"
-	"sync"
 )
 
 var (
@@ -16,6 +17,7 @@ type Manager struct {
 	plugins     map[string]Plugin
 	hookManager *HookManager
 	mu          sync.RWMutex
+	started     map[string]Plugin
 }
 
 func InitManager() *Manager {
@@ -23,6 +25,7 @@ func InitManager() *Manager {
 		GlobalManager = &Manager{
 			plugins:     make(map[string]Plugin),
 			hookManager: NewHookManager(),
+			started:     make(map[string]Plugin),
 		}
 	})
 	return GlobalManager
@@ -56,29 +59,50 @@ func (m *Manager) Register(p Plugin) error {
 }
 
 func (m *Manager) StartAll() error {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	for name, p := range m.plugins {
-		if err := p.Start(); err != nil {
-			logger.Error("插件启动失败 %s: %v", name, err)
-			return err
+		if _, exists := m.started[name]; exists {
+			continue
 		}
+		if err := p.Start(); err != nil {
+			return fmt.Errorf("插件启动失败 %s: %w", name, err)
+		}
+		m.started[name] = p
 		logger.OK("插件启动: %s", name)
 	}
 	return nil
 }
 
 func (m *Manager) StopAll() {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	for name, p := range m.plugins {
 		if err := p.Stop(); err != nil {
 			logger.Error("插件停止失败 %s: %v", name, err)
 		} else {
+			delete(m.started, name)
 			logger.OK("插件停止: %s", name)
 		}
+	}
+}
+
+func (m *Manager) StopRuntime() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for name, p := range m.started {
+		stop := p.Stop
+		if runtime, ok := p.(interface{ StopRuntime() error }); ok {
+			stop = runtime.StopRuntime
+		}
+		if err := stop(); err != nil {
+			logger.Error("插件运行时清理失败 %s: %v", name, err)
+			continue
+		}
+		delete(m.started, name)
 	}
 }
 

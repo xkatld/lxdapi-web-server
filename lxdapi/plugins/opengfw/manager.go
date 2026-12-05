@@ -2,6 +2,7 @@ package opengfw
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -21,18 +22,22 @@ import (
 
 const MAX_LOG_LINES = 1000
 const MAX_LOG_BYTES = 1 << 20
+const ENGINE_START_TIMEOUT = 5 * time.Second
+const ENGINE_POLL_INTERVAL = 50 * time.Millisecond
 
 var err_invalid_pid = errors.New("防火墙进程编号无效")
+var remove_default_forwarding = NewNFTablesManager(NFT_QUEUE_NUM).Remove
 
 type ProcessManager struct {
-	bin_path    string
-	config_path string
-	rules_path  string
-	pid_file    string
-	log_file    string
-	mu          sync.Mutex
-	started_at  time.Time
-	started_pid int
+	bin_path         string
+	config_path      string
+	rules_path       string
+	pid_file         string
+	log_file         string
+	mu               sync.Mutex
+	started_at       time.Time
+	started_pid      int
+	nftables_manager *NFTablesManager
 }
 
 func NewProcessManager(work_dir string) *ProcessManager {
@@ -45,21 +50,92 @@ func NewProcessManager(work_dir string) *ProcessManager {
 	}
 }
 
-func (m *ProcessManager) Start() error {
+func (m *ProcessManager) Start(nftables_manager *NFTablesManager) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.start()
+	return m.start_runtime(nftables_manager)
 }
 
-func (m *ProcessManager) start() error {
-	fd, _, err := m.verified_process()
+func (m *ProcessManager) start_runtime(nftables_manager *NFTablesManager) error {
+	m.nftables_manager = nftables_manager
+	fd, pid, err := m.verified_process()
 	if err != nil {
 		return err
 	}
 	if fd >= 0 {
 		unix.Close(fd)
+		if pid == m.started_pid {
+			return setup_forwarding(nftables_manager)
+		}
+		if err := m.stop_process(); err != nil {
+			return err
+		}
+	}
+	if err := nftables_manager.RemoveEngineTable(); err != nil {
+		return err
+	}
+	if err := m.start(); err != nil {
+		return errors.Join(err, nftables_manager.RemoveEngineTable())
+	}
+	err = m.wait_engine_table()
+	if err == nil {
+		err = setup_forwarding(nftables_manager)
+	}
+	if err == nil {
 		return nil
 	}
+	if stop_err := m.stop_process(); stop_err != nil {
+		return errors.Join(err, stop_err)
+	}
+	return errors.Join(err, nftables_manager.RemoveEngineTable())
+}
+
+func setup_forwarding(nftables_manager *NFTablesManager) error {
+	if err := nftables_manager.RemoveEngineTable(); err != nil {
+		return err
+	}
+	return nftables_manager.Setup()
+}
+
+func (m *ProcessManager) wait_engine_table() error {
+	fd, _, err := m.verified_process()
+	if err != nil {
+		return err
+	}
+	if fd < 0 {
+		return fmt.Errorf("防火墙进程在初始化时退出")
+	}
+	defer unix.Close(fd)
+	ctx, cancel := context.WithTimeout(context.Background(), ENGINE_START_TIMEOUT)
+	defer cancel()
+	ticker := time.NewTicker(ENGINE_POLL_INTERVAL)
+	defer ticker.Stop()
+	for {
+		if wait_process_exit(fd, 0) {
+			return fmt.Errorf("防火墙进程在初始化时退出")
+		}
+		exists, err := engine_table_exists(ctx)
+		if ctx.Err() != nil {
+			return fmt.Errorf("等待防火墙引擎占位表超时")
+		}
+		if err != nil {
+			return err
+		}
+		if exists {
+			if wait_process_exit(fd, 0) {
+				return fmt.Errorf("防火墙进程在初始化时退出")
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("等待防火墙引擎占位表超时")
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *ProcessManager) start() error {
 	binary, err := os.Lstat(m.bin_path)
 	if err != nil || !binary.Mode().IsRegular() || binary.Mode().Perm()&0022 != 0 {
 		return fmt.Errorf("防火墙二进制文件不可用")
@@ -106,10 +182,25 @@ func (m *ProcessManager) start() error {
 func (m *ProcessManager) Stop() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.stop()
+	return m.stop_with_rules(m.nftables_manager)
 }
 
-func (m *ProcessManager) stop() error {
+func (m *ProcessManager) stop_runtime(nftables_manager *NFTablesManager) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stop_with_rules(nftables_manager)
+}
+
+func (m *ProcessManager) stop_with_rules(nftables_manager *NFTablesManager) error {
+	stop_err := m.stop_process()
+	if nftables_manager == nil {
+		return errors.Join(stop_err, remove_default_forwarding())
+	}
+	m.nftables_manager = nftables_manager
+	return errors.Join(stop_err, nftables_manager.Remove())
+}
+
+func (m *ProcessManager) stop_process() error {
 	fd, _, err := m.verified_process()
 	if err != nil {
 		return err
@@ -131,13 +222,13 @@ func (m *ProcessManager) stop() error {
 	return m.clear_stale_pid()
 }
 
-func (m *ProcessManager) Restart() error {
+func (m *ProcessManager) Restart(nftables_manager *NFTablesManager) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.stop(); err != nil {
+	if err := m.stop_with_rules(nftables_manager); err != nil {
 		return err
 	}
-	return m.start()
+	return m.start_runtime(nftables_manager)
 }
 
 func (m *ProcessManager) reload_if_running() error {

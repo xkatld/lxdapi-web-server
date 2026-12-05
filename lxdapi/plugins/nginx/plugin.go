@@ -100,6 +100,10 @@ func (p *NginxPlugin) Start() error {
 	return p.apply_config(false, false)
 }
 
+func (p *NginxPlugin) StopRuntime() error {
+	return nil
+}
+
 func (p *NginxPlugin) Stop() error {
 	p.apply_mu.Lock()
 	defer p.apply_mu.Unlock()
