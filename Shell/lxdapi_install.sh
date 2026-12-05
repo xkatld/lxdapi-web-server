@@ -55,13 +55,19 @@ install_package() {
 }
 
 install_base_packages() {
-	info "更新软件包列表..."
-	apt-get update >/dev/null 2>&1
-	apt-get autoremove -y >/dev/null 2>&1
+    local -a packages=(nftables)
+    info "更新软件包列表..."
+    apt-get update >/dev/null 2>&1 || err "无法更新软件包列表"
 
-	info "安装基础软件包..."
-	DEBIAN_FRONTEND=noninteractive apt-get install -y unzip e2fsprogs bc fdisk parted >/dev/null 2>&1
-	ok "软件包安装完成"
+    if [[ "$1" =~ ^[yY]$ ]]; then
+        apt-get autoremove -y >/dev/null 2>&1 || err "无法清理无用软件包"
+        packages+=(unzip e2fsprogs bc fdisk parted)
+    fi
+
+    info "安装基础软件包..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}" >/dev/null 2>&1 || err "基础软件包安装失败"
+    nft --version >/dev/null 2>&1 || err "无法执行 nft 命令"
+    ok "软件包安装完成"
 }
 
 deploy_lxdapi() {
@@ -106,6 +112,7 @@ deploy_lxdapi() {
     info "最新版本: $latest_tag"
     reading "请输入安装版本 [$latest_tag]：" install_version
     install_version=${install_version:-$latest_tag}
+    [[ "$install_version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && "$install_version" != *..* ]] || err "安装版本号无效"
     ok "安装版本: $install_version"
     
     download_url="${base_url}/${install_version}/lxdapi-linux-${arch}.tar.gz"
@@ -113,8 +120,8 @@ deploy_lxdapi() {
     info "下载 lxdapi..."
     info "下载地址: $download_url"
     
-    temp_file=$(mktemp)
-    if wget -q --show-progress -O "$temp_file" "$download_url" 2>&1; then
+    temp_file=$(mktemp) || err "无法创建临时文件"
+    if wget -nv --show-progress --timeout=30 --tries=1 -O "$temp_file" "$download_url" 2>&1; then
         ok "下载完成"
     else
         rm -f "$temp_file"
@@ -122,9 +129,66 @@ deploy_lxdapi() {
     fi
     
     info "解压到 /opt/lxdapi..."
-    mkdir -p /opt/lxdapi
-    tar -xzf "$temp_file" -C /opt/lxdapi --strip-components=1
+    if [ -L /opt/lxdapi ] || ! install -d -o root -g root -m 0700 /opt/lxdapi; then
+        rm -f "$temp_file"
+        err "无法准备安全的安装目录"
+    fi
+    if ! existing_link=$(find /opt/lxdapi -type l -print -quit) || [[ -n "$existing_link" ]]; then
+        rm -f "$temp_file"
+        err "安装目录含有符号链接，无法安全解包"
+    fi
+    if ! (set -o pipefail; tar -tvzf "$temp_file" | awk 'substr($0, 1, 1) !~ /^[-d]$/ { bad = 1 } END { exit bad }'); then
+        rm -f "$temp_file"
+        err "发布包包含不支持的文件类型"
+    fi
+    if ! (umask 077; tar --no-same-owner --no-same-permissions -xzf "$temp_file" -C /opt/lxdapi --strip-components=1); then
+        rm -f "$temp_file"
+        err "解包失败"
+    fi
     rm -f "$temp_file"
+    chown -R root:root /opt/lxdapi || err "无法设置安装目录属主"
+    chmod 0700 /opt/lxdapi || err "无法收紧安装目录权限"
+    install -d -m 0700 /opt/lxdapi/configs /opt/lxdapi/backup || err "无法准备配置和备份目录"
+    for private_dir in /opt/lxdapi/configs /opt/lxdapi/backup /opt/lxdapi/certs; do
+        [ ! -L "$private_dir" ] || err "私有目录不能是符号链接: $private_dir"
+        [ -d "$private_dir" ] || continue
+        find "$private_dir" -type d -exec chmod 0700 {} + || err "无法收紧目录权限: $private_dir"
+        find "$private_dir" -type f -exec chmod 0600 {} + || err "无法收紧文件权限: $private_dir"
+    done
+    for db_file in /opt/lxdapi/lxdapi.db{,-wal,-shm,-journal}; do
+        [ ! -L "$db_file" ] || err "数据库文件不能是符号链接: $db_file"
+        [ -f "$db_file" ] || continue
+        chmod 0600 "$db_file" || err "无法收紧数据库权限: $db_file"
+    done
+    exec_bin="/opt/lxdapi/lxdapi-$arch"
+    if [ ! -f "$exec_bin" ] || [ -L "$exec_bin" ]; then
+        err "未找到有效的可执行文件: $exec_bin"
+    fi
+    chmod 0700 "$exec_bin" || err "无法收紧可执行文件权限"
+}
+
+replace_config_value() {
+    local placeholder="$1" value="$2"
+    if [[ "${3:-}" == string ]]; then
+        value=${value//\/\\}
+        value=${value//\"/\\\"}
+        value=${value//$'	'/\\t}
+    elif [[ ! "$value" =~ ^(0|[1-9][0-9]*)$ && "$value" != true && "$value" != false ]]; then
+        err "配置值必须为整数或布尔值: $placeholder"
+    fi
+    value=${value//\\/\\\\}
+    value=${value//&/'\&'}
+    value=${value//|/'\|'}
+    sed -i "s|$placeholder|$value|g" "$config_file" || err "无法替换配置占位符: $placeholder"
+}
+
+check_config_placeholders() {
+    LC_ALL=C grep -Eq '__[A-Z][A-Z0-9_]*__' "$1"
+    case $? in
+        0) err "配置文件仍有未替换的占位符: $1" ;;
+        1) return 0 ;;
+        *) err "无法扫描配置文件中的占位符: $1" ;;
+    esac
 }
 
 configure_lxdapi() {
@@ -132,7 +196,7 @@ configure_lxdapi() {
     
     config_file="/opt/lxdapi/configs/config.yaml"
     
-    if [ ! -f "$config_file" ]; then
+    if [[ ! -f "$config_file" || -L "$config_file" || -L /opt/lxdapi || -L /opt/lxdapi/configs ]]; then
         err "配置文件不存在: $config_file"
     fi
     
@@ -285,33 +349,36 @@ EOF
     db_type="sqlite"
 
     info "写入配置文件..."
-    sed -i "s|__SERVER_PORT__|$server_port|g" "$config_file"
-    sed -i "s|__API_HASH__|$api_hash|g" "$config_file"
-    sed -i "s|__ADMIN_USER__|$admin_user|g" "$config_file"
-    sed -i "s|__ADMIN_PASS__|$admin_pass|g" "$config_file"
-    sed -i "s|__SESSION_SECRET__|$session_secret|g" "$config_file"
-    sed -i "s|__TRAFFIC_INTERVAL__|$traffic_interval|g" "$config_file"
-    sed -i "s|__TRAFFIC_BATCH_SIZE__|$traffic_batch_size|g" "$config_file"
-    sed -i "s|__AUTO_CLEANUP_DAYS__|$auto_cleanup_days|g" "$config_file"
-    sed -i "s|__TASK_BACKEND__|$task_backend|g" "$config_file"
-    sed -i "s|__DB_TYPE__|$db_type|g" "$config_file"
-    sed -i "s|__REDIS_HOST__|localhost|g" "$config_file"
-    sed -i "s|__REDIS_PORT__|6379|g" "$config_file"
-    sed -i "s|__REDIS_PASSWORD__||g" "$config_file"
-    sed -i "s|__REDIS_DB__|0|g" "$config_file"
-    sed -i "s|__MYSQL_HOST__|localhost|g" "$config_file"
-    sed -i "s|__MYSQL_PORT__|3306|g" "$config_file"
-    sed -i "s|__MYSQL_USER__|root|g" "$config_file"
-    sed -i "s|__MYSQL_PASSWORD__||g" "$config_file"
-    sed -i "s|__MYSQL_DATABASE__|lxdapi|g" "$config_file"
-    sed -i "s|__POSTGRES_HOST__|localhost|g" "$config_file"
-    sed -i "s|__POSTGRES_PORT__|5432|g" "$config_file"
-    sed -i "s|__POSTGRES_USER__|postgres|g" "$config_file"
-    sed -i "s|__POSTGRES_PASSWORD__||g" "$config_file"
-    sed -i "s|__POSTGRES_DATABASE__|lxdapi|g" "$config_file"
-    sed -i "s|__POSTGRES_SSLMODE__|disable|g" "$config_file"
-    sed -i "s|__NGINX_ENABLED__|$nginx_enabled_value|g" "$config_file"
-    sed -i "s|__ACME_ENABLED__|$acme_enabled_value|g" "$config_file"
+    chown root:root "$config_file" && chmod 0600 "$config_file" || err "无法收紧配置文件权限"
+    replace_config_value __SERVER_PORT__ "$server_port"
+    replace_config_value __API_HASH__ "$api_hash" string
+    replace_config_value __ADMIN_USER__ "$admin_user" string
+    replace_config_value __ADMIN_PASS__ "$admin_pass" string
+    replace_config_value __SESSION_SECRET__ "$session_secret" string
+    replace_config_value __TRAFFIC_INTERVAL__ "$traffic_interval"
+    replace_config_value __TRAFFIC_BATCH_SIZE__ "$traffic_batch_size"
+    replace_config_value __AUTO_CLEANUP_DAYS__ "$auto_cleanup_days"
+    replace_config_value __AUTO_CLEANUP_DAYS__ "$auto_cleanup_days"
+    replace_config_value __TASK_BACKEND__ "$task_backend" string
+    replace_config_value __DB_TYPE__ "$db_type" string
+    replace_config_value __REDIS_HOST__ localhost string
+    replace_config_value __REDIS_PORT__ 6379
+    replace_config_value __REDIS_PASSWORD__ "" string
+    replace_config_value __REDIS_DB__ 0
+    replace_config_value __MYSQL_HOST__ localhost string
+    replace_config_value __MYSQL_PORT__ 3306
+    replace_config_value __MYSQL_USER__ root string
+    replace_config_value __MYSQL_PASSWORD__ "" string
+    replace_config_value __MYSQL_DATABASE__ lxdapi string
+    replace_config_value __POSTGRES_HOST__ localhost string
+    replace_config_value __POSTGRES_PORT__ 5432
+    replace_config_value __POSTGRES_USER__ postgres string
+    replace_config_value __POSTGRES_PASSWORD__ "" string
+    replace_config_value __POSTGRES_DATABASE__ lxdapi string
+    replace_config_value __POSTGRES_SSLMODE__ disable string
+    replace_config_value __NGINX_ENABLED__ "$nginx_enabled_value"
+    replace_config_value __ACME_ENABLED__ "$acme_enabled_value"
+    check_config_placeholders "$config_file"
    
     ok "配置文件已更新 (已固定 SQLite & Memory 模式)"
    }
@@ -320,13 +387,12 @@ setup_lxdapi_service() {
     info "配置 lxdapi 系统服务..."
     
     config_file="/opt/lxdapi/configs/config.yaml"
-    if [ ! -f "$config_file" ]; then
+    if [[ ! -f "$config_file" || -L "$config_file" || -L /opt/lxdapi || -L /opt/lxdapi/configs ]]; then
         err "配置文件不存在: $config_file"
     fi
     
-    if grep -q "__SERVER_PORT__" "$config_file"; then
-        err "配置文件未完成配置"
-    fi
+    check_config_placeholders "$config_file"
+    nft --version >/dev/null 2>&1 || err "无法执行 nft 命令"
     
     sys_arch=$(uname -m)
     case $sys_arch in
@@ -343,6 +409,7 @@ setup_lxdapi_service() {
     
     service_file="/etc/systemd/system/lxdapi.service"
     
+    [ ! -L "$service_file" ] || err "服务单元不能是符号链接"
     cat > "$service_file" << EOF
 [Unit]
 Description=LXD API Server
@@ -352,6 +419,7 @@ Wants=lxd.service
 [Service]
 Type=simple
 User=root
+UMask=0077
 WorkingDirectory=/opt/lxdapi
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 ExecStart=$exec_bin
@@ -365,11 +433,10 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
     
+    [ "$?" -eq 0 ] || err "无法写入服务单元"
     ok "服务文件已创建: $service_file"
     
-    systemctl daemon-reload
-    systemctl enable lxdapi
-    systemctl start lxdapi
+    systemctl daemon-reload && systemctl enable lxdapi && systemctl start lxdapi || err "无法启动 lxdapi 服务"
     
     info "等待服务启动..."
     for i in {1..10}; do
@@ -383,6 +450,7 @@ EOF
     else
         warn "lxdapi 服务启动失败"
         journalctl -u lxdapi -n 20 --no-pager
+        return 1
     fi
 }
 
@@ -395,14 +463,9 @@ main() {
     echo
     
     echo "======== 步骤 1/5: 基础软件包安装 ========"
-    reading "是否安装基础软件包？(y/n) [y]：" step1_confirm
+    reading "是否安装其余基础软件包？nftables 为必装依赖，输入 y 或 n [y]：" step1_confirm
     step1_confirm=${step1_confirm:-y}
-    if [[ "$step1_confirm" =~ ^[yY]$ ]]; then
-        install_base_packages
-        ok "基础软件包安装完成"
-    else
-        info "已跳过基础软件包安装"
-    fi
+    install_base_packages "$step1_confirm"
     echo
 
     echo "======== 步骤 2/5: 下载 ========"
@@ -431,7 +494,7 @@ main() {
     reading "是否启动 lxdapi 服务？(y/n) [y]：" step4_confirm
     step4_confirm=${step4_confirm:-y}
     if [[ "$step4_confirm" =~ ^[yY]$ ]]; then
-        setup_lxdapi_service
+        setup_lxdapi_service || err "服务启动失败"
         ok "服务已启动"
     else
         info "已跳过服务启动"
