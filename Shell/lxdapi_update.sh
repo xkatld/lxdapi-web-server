@@ -7,16 +7,25 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 
 log() { echo -e "$1"; }
-ok() { log "${GREEN}[OK]${NC} $1"; }
-info() { log "${BLUE}[INFO]${NC} $1"; }
-warn() { log "${YELLOW}[WARN]${NC} $1"; }
-err() { log "${RED}[ERR]${NC} $1"; exit 1; }
+ok() { log "${GREEN}[正确]${NC} $1"; }
+info() { log "${BLUE}[提示]${NC} $1"; }
+warn() { log "${YELLOW}[注意]${NC} $1"; }
+err() { log "${RED}[错误]${NC} $1"; exit 1; }
 
 INSTALL_DIR="/opt/lxdapi"
 CONFIG_FILE="$INSTALL_DIR/configs/config.yaml"
 BACKUP_DIR="$INSTALL_DIR/backup"
 SERVICE_NAME="lxdapi"
-UPDATED_FILES=()
+SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME.service"
+PLUGIN_DIRS=(plugins plugins/nginx plugins/opengfw plugins/opengfw/bin plugins/opengfw/data)
+updated_files=()
+created_dirs=()
+backup_path=
+work_dir=
+service_was_active=false
+stop_attempted=false
+start_attempted=false
+update_succeeded=false
 
 check_environment() {
     local tool
@@ -25,13 +34,13 @@ check_environment() {
     if (( EUID != 0 )); then
         err "请以管理员权限运行更新脚本"
     fi
-    if [ ! -d "$INSTALL_DIR" ]; then
+    if [[ ! -d "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
         err "未检测到 lxdapi 安装目录: $INSTALL_DIR"
     fi
-    if [ ! -f "$CONFIG_FILE" ]; then
+    if [[ ! -f "$CONFIG_FILE" || -L "$CONFIG_FILE" || -L "$INSTALL_DIR/configs" ]]; then
         err "未找到配置文件: $CONFIG_FILE"
     fi
-    for tool in tar awk install systemctl; do
+    for tool in tar awk install systemctl flock cmp find; do
         command -v "$tool" >/dev/null 2>&1 || err "缺少必要命令: $tool"
     done
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
@@ -39,6 +48,100 @@ check_environment() {
     fi
 
     ok "环境检测通过"
+}
+
+check_legacy_nginx_config() {
+    local nginx_enabled site target
+    local -a residual_sites=()
+
+    nginx_enabled=$(awk '
+        {
+            sub(/[[:space:]]*\043.*/, "")
+            sub(/[[:space:]]+$/, "")
+            if ($0 == "") next
+            match($0, /^ */)
+            indent = RLENGTH
+            entry = substr($0, indent + 1)
+            if (indent == 0) {
+                in_plugins = (entry == "plugins:")
+                plugins_indent = 0
+                in_nginx = 0
+                next
+            }
+            if (!in_plugins) next
+            if (!plugins_indent) plugins_indent = indent
+            if (indent == plugins_indent) {
+                in_nginx = (entry == "nginx:")
+                nginx_indent = 0
+                next
+            }
+            if (!in_nginx) next
+            if (!nginx_indent) nginx_indent = indent
+            if (indent == nginx_indent && entry ~ /^enabled:[[:space:]]*/) {
+                sub(/^enabled:[[:space:]]*/, "", entry)
+                sub(/^["\047]/, "", entry)
+                sub(/["\047]$/, "", entry)
+                print tolower(entry)
+                exit
+            }
+        }
+    ' "$CONFIG_FILE") || err "无法读取 Nginx 插件配置"
+    [ "$nginx_enabled" != true ] || return 0
+
+    for site in "$INSTALL_DIR"/plugins/nginx/conf/sites/*.conf; do
+        if [ -f "$site" ] || [ -L "$site" ]; then
+            residual_sites+=("$site")
+        fi
+    done
+
+    for site in /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do
+        if [ "$site" = /etc/nginx/conf.d/lxdapi.conf ]; then
+            if [ -f "$site" ] || [ -L "$site" ]; then
+                residual_sites+=("$site")
+            fi
+            continue
+        fi
+        target=
+        if [ -L "$site" ]; then
+            target=$(readlink -m -- "$site" || true)
+        fi
+        if [[ "$target" == "$INSTALL_DIR/plugins/nginx/"* ]] ||
+            { [ -f "$site" ] && grep -Fq -- "$INSTALL_DIR/plugins/nginx/" "$site"; }; then
+            residual_sites+=("$site")
+        fi
+    done
+
+    [ "${#residual_sites[@]}" -gt 0 ] || return 0
+    if [ -z "$nginx_enabled" ]; then
+        warn "旧配置缺少 plugins.nginx.enabled 或未设置其值，发现 LXDAPI 的 Nginx 历史站点或引用"
+    else
+        warn "plugins.nginx.enabled 未启用，发现 LXDAPI 的 Nginx 历史站点或引用"
+    fi
+    printf '  %s\n' "${residual_sites[@]}"
+    warn "如不再使用这些站点，请备份并将专用站点文件移出 Nginx 加载目录，或从共享配置中移除对应引用"
+    warn "完成隔离后，请执行 nginx -t，检查通过再执行 systemctl reload nginx"
+}
+
+harden_private_dir() {
+    local private_dir="$1"
+    [ ! -L "$private_dir" ] || { warn "私有目录不能是符号链接: $private_dir"; return 1; }
+    [ -d "$private_dir" ] || return 0
+    chown -R root:root "$private_dir" || { warn "无法设置目录属主: $private_dir"; return 1; }
+    find "$private_dir" -type d -exec chmod 0700 {} + || { warn "无法收紧目录权限: $private_dir"; return 1; }
+    find "$private_dir" -type f -exec chmod 0600 {} + || { warn "无法收紧文件权限: $private_dir"; return 1; }
+}
+
+harden_permissions() {
+    local db_file
+    chown root:root "$INSTALL_DIR" || { warn "无法设置安装目录属主"; return 1; }
+    chmod 0700 "$INSTALL_DIR" || { warn "无法收紧安装目录权限"; return 1; }
+    harden_private_dir "$INSTALL_DIR/configs" || return 1
+    harden_private_dir "$INSTALL_DIR/certs" || return 1
+    for db_file in "$INSTALL_DIR"/lxdapi.db{,-wal,-shm,-journal}; do
+        [ ! -L "$db_file" ] || { warn "数据库文件不能是符号链接: $db_file"; return 1; }
+        [ -f "$db_file" ] || continue
+        chown root:root "$db_file" && chmod 0600 "$db_file" || { warn "无法收紧数据库权限: $db_file"; return 1; }
+    done
 }
 
 detect_arch() {
@@ -135,18 +238,40 @@ service_unit_exists() {
 }
 
 stop_service() {
-    info "停止 $SERVICE_NAME 服务..."
-    
-    if systemctl is-active --quiet $SERVICE_NAME; then
-        systemctl stop $SERVICE_NAME
-        sleep 2
-        if systemctl is-active --quiet $SERVICE_NAME; then
-            err "无法停止 $SERVICE_NAME 服务"
-        fi
-        ok "服务已停止"
-    else
-        warn "服务未运行"
+    if ! service_unit_exists && ! systemctl is-active --quiet "$SERVICE_NAME"; then
+        return 0
     fi
+    if ! systemctl stop "$SERVICE_NAME" || systemctl is-active --quiet "$SERVICE_NAME"; then
+        warn "无法停止 $SERVICE_NAME 服务"
+        return 1
+    fi
+    ok "服务已停止"
+}
+
+check_update_paths() {
+    local path file
+    for path in "${PLUGIN_DIRS[@]}" configs backup certs; do
+        if [[ -L "$INSTALL_DIR/$path" || ( -e "$INSTALL_DIR/$path" && ! -d "$INSTALL_DIR/$path" ) ]]; then
+            warn "安装路径不是有效目录: $path"
+            return 1
+        fi
+    done
+    for path in "lxdapi-$ARCH" lxdapi.db{,-wal,-shm,-journal}; do
+        if [[ -L "$INSTALL_DIR/$path" || ( -e "$INSTALL_DIR/$path" && ! -f "$INSTALL_DIR/$path" ) ]]; then
+            warn "安装路径不是有效文件: $path"
+            return 1
+        fi
+    done
+    if [[ ! -f "$INSTALL_DIR/lxdapi-$ARCH" ]]; then
+        warn "未找到待更新的可执行文件"
+        return 1
+    fi
+    while IFS= read -r -d '' file; do
+        if [[ -L "$INSTALL_DIR/$file" || ( -e "$INSTALL_DIR/$file" && ! -f "$INSTALL_DIR/$file" ) ]]; then
+            warn "插件资源不是有效文件: $file"
+            return 1
+        fi
+    done < <(list_plugin_files "$INSTALL_DIR")
 }
 
 list_plugin_files() {
@@ -162,82 +287,83 @@ list_plugin_files() {
 }
 
 backup_files() {
-    local file
+    local file db_file
     info "备份当前文件..."
-    
-    BACKUP_TIME=$(date +%Y%m%d_%H%M%S)
-    BACKUP_PATH="$BACKUP_DIR/$BACKUP_TIME"
-    mkdir -p "$BACKUP_DIR" && mkdir "$BACKUP_PATH" || return 1
-    
-    cp -p "$CONFIG_FILE" "$BACKUP_PATH/config.yaml" || return 1
-    ok "配置文件已备份到: $BACKUP_PATH/config.yaml"
-    
-    if [[ -f "$INSTALL_DIR/lxdapi-$ARCH" || -L "$INSTALL_DIR/lxdapi-$ARCH" ]]; then
-        cp -aT "$INSTALL_DIR/lxdapi-$ARCH" "$BACKUP_PATH/lxdapi-$ARCH" || return 1
-        ok "二进制文件已备份"
-    fi
-    
-    if [ -d "$INSTALL_DIR/certs" ]; then
-        cp -r "$INSTALL_DIR/certs" "$BACKUP_PATH/certs" || return 1
-        ok "证书文件已备份"
-    fi
-    
-    if [ -f "$INSTALL_DIR/lxdapi.db" ]; then
-        cp "$INSTALL_DIR/lxdapi.db" "$BACKUP_PATH/lxdapi.db" || return 1
-        ok "数据库文件已备份"
-    fi
+    install -d -o root -g root -m 0700 "$BACKUP_DIR" || return 1
+    backup_path=$(mktemp -d "$BACKUP_DIR/$(date +%Y%m%d_%H%M%S).XXXXXX") || return 1
+    install -o root -g root -m 0600 "$CONFIG_FILE" "$backup_path/config.yaml" || return 1
+    cp -aT -- "$INSTALL_DIR/lxdapi-$ARCH" "$backup_path/lxdapi-$ARCH" || return 1
 
+    if [[ -e "$SERVICE_FILE" || -L "$SERVICE_FILE" ]]; then
+        cp -aT -- "$SERVICE_FILE" "$backup_path/$SERVICE_NAME.service" || return 1
+    fi
+    if [[ -d "$INSTALL_DIR/certs" ]]; then
+        cp -aT -- "$INSTALL_DIR/certs" "$backup_path/certs" || return 1
+        harden_private_dir "$backup_path/certs" || return 1
+    fi
+    for db_file in "$INSTALL_DIR"/lxdapi.db{,-wal,-shm,-journal}; do
+        [[ -f "$db_file" ]] || continue
+        install -o root -g root -m 0600 "$db_file" "$backup_path/${db_file##*/}" || return 1
+    done
     while IFS= read -r -d '' file; do
-        mkdir -p "$BACKUP_PATH/${file%/*}" || return 1
-        cp -aT "$INSTALL_DIR/$file" "$BACKUP_PATH/$file" || return 1
+        mkdir -p "$backup_path/${file%/*}" || return 1
+        cp -aT -- "$INSTALL_DIR/$file" "$backup_path/$file" || return 1
     done < <(list_plugin_files "$INSTALL_DIR")
-    ok "插件静态资源备份完成"
+    ok "文件已备份到: $backup_path"
 }
 
 install_update_file() {
-    local release_dir="$1" file="$2" mode="$3"
-
-    if [[ -L "$release_dir/$file" || -d "$INSTALL_DIR/$file" ]]; then
+    local source_file="$1" file="$2" mode="$3" target="$INSTALL_DIR/$2"
+    if [[ ! -f "$source_file" || -L "$source_file" || -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
         warn "无法更新文件: $file"
         return 1
     fi
-
-    UPDATED_FILES+=("$file")
-    install -m "$mode" -T "$release_dir/$file" "$INSTALL_DIR/$file"
+    updated_files+=("$file")
+    install -o root -g root -m "$mode" -T -- "$source_file" "$target"
 }
 
 update_files() {
     local release_dir="$1" dir file mode
-
-    for dir in plugins plugins/nginx plugins/opengfw plugins/opengfw/bin plugins/opengfw/data; do
-        if [[ -L "$INSTALL_DIR/$dir" ]]; then
-            warn "插件目录为符号链接: $dir"
-            return 1
+    install_update_file "$release_dir/lxdapi-$ARCH" "lxdapi-$ARCH" 0700 || return 1
+    for dir in "${PLUGIN_DIRS[@]}"; do
+        if [[ ! -d "$INSTALL_DIR/$dir" ]]; then
+            mkdir -- "$INSTALL_DIR/$dir" || return 1
+            created_dirs+=("$dir")
         fi
     done
-
-    install_update_file "$release_dir" "lxdapi-$ARCH" 755 || return 1
-    mkdir -p "$INSTALL_DIR/plugins/nginx" "$INSTALL_DIR/plugins/opengfw/bin" "$INSTALL_DIR/plugins/opengfw/data" || return 1
-
     while IFS= read -r -d '' file; do
         case "$file" in
-            *.sh|plugins/opengfw/bin/*) mode=755 ;;
-            *) mode=644 ;;
+            *.sh|plugins/opengfw/bin/*) mode=0755 ;;
+            *) mode=0644 ;;
         esac
-        install_update_file "$release_dir" "$file" "$mode" || return 1
+        install_update_file "$release_dir/$file" "$file" "$mode" || return 1
     done < <(list_plugin_files "$release_dir")
 }
 
+validate_archive() (
+    set -o pipefail
+    local archive="$1" package="lxdapi-$ARCH"
+    LC_ALL=C tar --quoting-style=escape -tzf "$archive" | awk -v package="$package" '
+        {
+            path = $0
+            sub(/\/$/, "", path)
+            if (path != package && index(path, package "/") != 1) bad = 1
+            if (path ~ /(^|\/)\.\.?($|\/)|\/\/|\\/ || seen[path]++) bad = 1
+            if (path == package "/" package) binary = 1
+        }
+        END { exit (bad || !binary) }
+    ' || return 1
+    LC_ALL=C tar --quoting-style=escape -tvzf "$archive" | awk '
+        substr($0, 1, 1) !~ /^[-d]$/ { bad = 1 }
+        END { exit bad }
+    '
+)
+
 download_latest() {
-    local download_url temp_dir release_dir package_file
+    local download_url="$BASE_URL/$UPDATE_VERSION/lxdapi-linux-$ARCH.tar.gz"
+    local package_file="$work_dir/package.tar.gz" release_dir="$work_dir/release"
     local -a download_command
-    info "下载版本 $UPDATE_VERSION..."
-    
-    download_url="${BASE_URL}/${UPDATE_VERSION}/lxdapi-linux-${ARCH}.tar.gz"
-    info "下载地址: $download_url"
-    temp_dir=$(mktemp -d) || return 1
-    release_dir="$temp_dir/release"
-    package_file="$temp_dir/package.tar.gz"
+    info "下载版本 $UPDATE_VERSION: $download_url"
 
     if command -v wget >/dev/null 2>&1; then
         download_command=(wget -nv --show-progress --timeout=30 --tries=1 -O)
@@ -245,60 +371,29 @@ download_latest() {
         download_command=(curl -fSL --connect-timeout 10 --max-time 600 -o)
     fi
     if ! "${download_command[@]}" "$package_file" "$download_url"; then
-        rm -rf -- "$temp_dir"
         warn "发布包下载失败，请检查网络连接及版本发布地址: $download_url"
         return 1
     fi
-    ok "下载完成"
-    
-    info "解压文件..."
-    if ! mkdir "$release_dir" || ! tar -xzf "$package_file" -C "$release_dir" --strip-components=1; then
-        rm -rf -- "$temp_dir"
-        warn "解压失败"
+    if ! validate_archive "$package_file" || ! mkdir -- "$release_dir" ||
+        ! tar --no-same-owner --no-same-permissions -xzf "$package_file" -C "$release_dir" --strip-components=1; then
+        warn "发布包格式无效或解包失败"
         return 1
     fi
-    if [ ! -f "$release_dir/lxdapi-$ARCH" ]; then
-        rm -rf -- "$temp_dir"
-        warn "解压后未找到可执行文件"
+    if [[ ! -f "$release_dir/lxdapi-$ARCH" || -L "$release_dir/lxdapi-$ARCH" ]]; then
+        warn "解包后未找到有效的可执行文件"
         return 1
     fi
-    
-    ok "解压完成"
-    
-    info "更新文件..."
-    if ! update_files "$release_dir"; then
-        rm -rf -- "$temp_dir"
-        warn "文件更新失败"
-        return 1
-    fi
-    rm -rf -- "$temp_dir"
-    
-    ok "文件更新完成"
+    ok "发布包已下载并解包"
 }
 
 check_acme_config() {
+    local tmp_cfg="$work_dir/config.yaml"
     info "检查配置文件中的 plugins.acme 配置节..."
 
-    if [ ! -f "$CONFIG_FILE" ]; then
-        warn "未找到配置文件: $CONFIG_FILE"
-        return
-    fi
-
-    if ! grep -Eq '^[[:space:]]*plugins:[[:space:]]*(\{\})?[[:space:]]*(#.*)?$' "$CONFIG_FILE"; then
-        if [ -s "$CONFIG_FILE" ] && [ -n "$(tail -c 1 "$CONFIG_FILE")" ]; then
-            printf '\n' >> "$CONFIG_FILE"
-        fi
-        cat >> "$CONFIG_FILE" << 'EOF'
-
-plugins:
-  acme:
-    enabled: false
-    cert_dir: "certs/acme"
-EOF
-        warn "检测到缺少 plugins 配置节，已自动补全 plugins.acme 默认配置"
+    if ! grep -Eq '^plugins:' "$CONFIG_FILE"; then
+        cat -- "$CONFIG_FILE" > "$tmp_cfg" || return 1
+        printf '\nplugins:\n  acme:\n    enabled: false\n    cert_dir: "certs/acme"\n' >> "$tmp_cfg" || return 1
     else
-        local tmp_cfg
-        tmp_cfg=$(mktemp)
         awk '
             BEGIN {
                 in_plugins = 0
@@ -407,8 +502,12 @@ EOF
                     flush_plugins_missing()
                 }
             }
-        ' "$CONFIG_FILE" > "$tmp_cfg" && mv "$tmp_cfg" "$CONFIG_FILE"
-        ok "已检查并幂等补全配置文件中的 plugins.acme 配置节"
+        ' "$CONFIG_FILE" > "$tmp_cfg" || return 1
+    fi
+
+    if ! cmp -s -- "$CONFIG_FILE" "$tmp_cfg"; then
+        install_update_file "$tmp_cfg" configs/config.yaml 0600 || return 1
+        ok "已补全 plugins.acme 配置节"
     fi
 
     if awk '
@@ -419,32 +518,31 @@ EOF
         in_acme && /^[[:space:]]+enabled:[[:space:]]*true/ { enabled=1 }
         END { exit(enabled ? 0 : 1) }
     ' "$CONFIG_FILE"; then
-        if [ ! -d "/var/www/html" ]; then
-            mkdir -p /var/www/html/.well-known/acme-challenge
-            chmod -R 755 /var/www/html
-            info "已自动创建 ACME 验证目录: /var/www/html"
+        if [[ ! -d /var/www/html/.well-known/acme-challenge ]]; then
+            mkdir -p -m 0755 -- /var/www/html/.well-known/acme-challenge || return 1
+            info "已创建 ACME 验证目录"
         fi
     fi
 }
 
 start_service() {
+    local second
     info "启动 $SERVICE_NAME 服务..."
-    
-    systemctl daemon-reload
-    systemctl start $SERVICE_NAME
-    
+
+    systemctl daemon-reload && systemctl start "$SERVICE_NAME" || return 1
+
     info "等待服务启动..."
-    for i in {1..10}; do
-        printf "\r[%-10s] %d/10s" "$(printf '#%.0s' $(seq 1 $i))" "$i"
+    for second in {1..10}; do
+        printf "\r[%-10s] %d/10s" "$(printf '#%.0s' $(seq 1 "$second"))" "$second"
         sleep 1
     done
     echo
-    
-    if systemctl is-active --quiet $SERVICE_NAME; then
+
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
         ok "服务已启动"
     else
         warn "服务启动失败，查看日志:"
-        journalctl -u $SERVICE_NAME -n 10 --no-pager
+        journalctl -u "$SERVICE_NAME" -n 10 --no-pager
         return 1
     fi
 }
@@ -457,90 +555,104 @@ show_result() {
     echo
     info "更新前版本: $CURRENT_VERSION"
     info "更新后版本: $UPDATE_VERSION"
-    info "备份目录: $BACKUP_PATH"
+    info "备份目录: $backup_path"
     echo
     info "===== 服务状态 ====="
-    systemctl status $SERVICE_NAME --no-pager | head -10
+    systemctl status "$SERVICE_NAME" --no-pager | head -10
 }
 
 rollback() {
-    local file restore_failed=0
+    local index file source restore_failed=0
     warn "执行回滚..."
-    
-    if [ -z "$BACKUP_PATH" ] || [ ! -d "$BACKUP_PATH" ]; then
-        err "无法回滚：备份目录不存在"
+
+    if [[ "$start_attempted" == true ]]; then
+        stop_service || warn "新服务停止失败，继续恢复文件"
     fi
-    
-    for file in "${UPDATED_FILES[@]}"; do
-        if [[ -e "$BACKUP_PATH/$file" || -L "$BACKUP_PATH/$file" ]]; then
-            if cp -aT --remove-destination "$BACKUP_PATH/$file" "$INSTALL_DIR/$file"; then
-                continue
-            fi
-        elif rm -f -- "$INSTALL_DIR/$file"; then
-            continue
+    for (( index=${#updated_files[@]}-1; index>=0; index-- )); do
+        file="${updated_files[index]}"
+        source="$backup_path/$file"
+        if [[ "$file" == configs/config.yaml ]]; then
+            source="$backup_path/config.yaml"
+        fi
+        if [[ -e "$source" || -L "$source" ]]; then
+            cp -aT --remove-destination -- "$source" "$INSTALL_DIR/$file" && continue
+        else
+            rm -f -- "$INSTALL_DIR/$file" && continue
         fi
         warn "文件回滚失败: $file"
         restore_failed=1
     done
+    for (( index=${#created_dirs[@]}-1; index>=0; index-- )); do
+        if ! rmdir -- "$INSTALL_DIR/${created_dirs[index]}"; then
+            warn "无法移除更新时创建的目录: ${created_dirs[index]}"
+            restore_failed=1
+        fi
+    done
+    if (( ${#updated_files[@]} > 0 )) && [[ -e "$backup_path/$SERVICE_NAME.service" || -L "$backup_path/$SERVICE_NAME.service" ]]; then
+        if ! cp -aT --remove-destination -- "$backup_path/$SERVICE_NAME.service" "$SERVICE_FILE"; then
+            warn "无法恢复服务单元"
+            restore_failed=1
+        fi
+    fi
+    if (( restore_failed != 0 )); then
+        warn "文件回滚未完成，请检查备份目录: $backup_path"
+        return 1
+    fi
+    if [[ "$service_was_active" == true ]]; then
+        start_service || { warn "文件已回滚，但原服务启动失败"; return 1; }
+    fi
+    ok "回滚完成"
+}
 
-    if ! cp -pT -- "$BACKUP_PATH/config.yaml" "$CONFIG_FILE"; then
-        warn "配置文件回滚失败: $CONFIG_FILE"
-        restore_failed=1
+finish_update() {
+    local status="$1"
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [[ "$stop_attempted" == true && "$update_succeeded" != true ]]; then
+        rollback || status=1
     fi
-    if [ "$restore_failed" -ne 0 ]; then
-        err "回滚失败，请检查备份目录: $BACKUP_PATH"
+    if [[ -n "$work_dir" ]]; then
+        rm -rf -- "$work_dir"
     fi
-
-    ok "文件回滚完成，已还原配置文件"
-    if service_unit_exists; then
-        systemctl restart "$SERVICE_NAME" || err "文件已回滚，但服务重启失败"
-        ok "回滚后服务已重启"
-    else
-        warn "未检测到 $SERVICE_NAME 服务单元，已跳过重启"
-    fi
+    exit "$status"
 }
 
 main() {
-    local confirm
-    echo
-    echo "========================================"
-    echo "        LXDAPI 更新脚本"
-    echo "        by Github-xkatld"
-    echo "========================================"
-    echo
-    
+    local confirm lock_fd
+    info "LXDAPI 更新脚本"
     check_environment
+    exec {lock_fd}< "$INSTALL_DIR" || err "无法打开安装目录"
+    flock -n "$lock_fd" || err "已有更新正在执行"
     detect_arch
+    check_update_paths || err "安装路径检查失败"
+    check_legacy_nginx_config
     get_current_version
     get_latest_version
-    
-    echo
     read_choice confirm "确认更新 y/n" y
-    
     if [[ ! "$confirm" =~ ^[yY]$ ]]; then
         info "已取消更新"
-        exit 0
+        return 0
     fi
-    
-    echo
-    stop_service
-    if ! backup_files; then
-        systemctl start "$SERVICE_NAME" || warn "备份失败后服务启动失败"
-        err "文件备份失败"
+
+    umask 077
+    trap 'finish_update "$?"' EXIT
+    trap 'exit 1' HUP INT TERM
+    work_dir=$(mktemp -d) || err "无法创建临时目录"
+    download_latest || err "下载或解包失败"
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        service_was_active=true
     fi
-    
-    if download_latest; then
-        check_acme_config
-        if start_service; then
-            show_result
-            return 0
-        fi
-        if systemctl is-active --quiet "$SERVICE_NAME" || service_unit_exists; then
-            systemctl stop "$SERVICE_NAME" || warn "停止 $SERVICE_NAME 服务失败，继续回滚文件"
-        fi
-    fi
-    rollback
-    exit 1
+    stop_attempted=true
+    stop_service || err "停止服务失败"
+    check_update_paths || err "安装路径检查失败"
+    harden_permissions || err "安装目录权限加固失败"
+    backup_files || err "文件备份失败"
+    update_files "$work_dir/release" || err "文件更新失败"
+    check_acme_config || err "检查 ACME 配置失败"
+    start_attempted=true
+    start_service || err "更新后的服务启动失败"
+    update_succeeded=true
+    show_result
 }
 
 main "$@"
