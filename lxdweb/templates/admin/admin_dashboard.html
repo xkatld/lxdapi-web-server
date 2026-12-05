@@ -207,7 +207,6 @@
                     
                     let resourcesHtml = '';
                     
-                    // CPU使用率
                     if (data.cpu) {
                         const cpuPercent = data.cpu.usage_percent.toFixed(1);
                         resourcesHtml += `
@@ -223,7 +222,6 @@
                         `;
                     }
                     
-                    // 内存使用
                     if (data.memory) {
                         const memPercent = data.memory.usage_percent.toFixed(1);
                         resourcesHtml += `
@@ -239,7 +237,6 @@
                         `;
                     }
                     
-                    // 硬盘使用（支持多个物理硬盘）
                     if (data.disks && data.disks.length > 0) {
                         data.disks.forEach(disk => {
                             const diskPercent = disk.usage_percent.toFixed(1);
@@ -257,7 +254,6 @@
                         });
                     }
                     
-                    // 系统负载
                     if (data.load) {
                         resourcesHtml += `
                             <div>
@@ -269,7 +265,6 @@
                         `;
                     }
 
-                    // 网络统计（横排显示）
                     if (data.network) {
                         resourcesHtml += `
                             <div>

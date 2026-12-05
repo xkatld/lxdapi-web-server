@@ -20,6 +20,7 @@ SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME.service"
 PLUGIN_DIRS=(plugins plugins/nginx plugins/opengfw plugins/opengfw/bin plugins/opengfw/data)
 updated_files=()
 created_dirs=()
+created_acme_dirs=()
 backup_path=
 work_dir=
 service_was_active=false
@@ -40,7 +41,7 @@ check_environment() {
     if [[ ! -f "$CONFIG_FILE" || -L "$CONFIG_FILE" || -L "$INSTALL_DIR/configs" ]]; then
         err "未找到配置文件: $CONFIG_FILE"
     fi
-    for tool in tar awk install systemctl flock cmp find; do
+    for tool in tar awk install systemctl flock cmp find timeout; do
         command -v "$tool" >/dev/null 2>&1 || err "缺少必要命令: $tool"
     done
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
@@ -366,7 +367,7 @@ download_latest() {
     info "下载版本 $UPDATE_VERSION: $download_url"
 
     if command -v wget >/dev/null 2>&1; then
-        download_command=(wget -nv --show-progress --timeout=30 --tries=1 -O)
+        download_command=(timeout 600 wget -nv --show-progress --timeout=30 --tries=1 -O)
     else
         download_command=(curl -fSL --connect-timeout 10 --max-time 600 -o)
     fi
@@ -519,7 +520,13 @@ check_acme_config() {
         END { exit(enabled ? 0 : 1) }
     ' "$CONFIG_FILE"; then
         if [[ ! -d /var/www/html/.well-known/acme-challenge ]]; then
-            mkdir -p -m 0755 -- /var/www/html/.well-known/acme-challenge || return 1
+            local dir
+            for dir in /var/www /var/www/html /var/www/html/.well-known /var/www/html/.well-known/acme-challenge; do
+                if [[ ! -d "$dir" ]]; then
+                    mkdir -m 0755 -- "$dir" || return 1
+                    created_acme_dirs+=("$dir")
+                fi
+            done
             info "已创建 ACME 验证目录"
         fi
     fi
@@ -588,6 +595,12 @@ rollback() {
             restore_failed=1
         fi
     done
+    for (( index=${#created_acme_dirs[@]}-1; index>=0; index-- )); do
+        if ! rmdir -- "${created_acme_dirs[index]}"; then
+            warn "无法移除更新时创建的 ACME 目录: ${created_acme_dirs[index]}"
+            restore_failed=1
+        fi
+    done
     if (( ${#updated_files[@]} > 0 )) && [[ -e "$backup_path/$SERVICE_NAME.service" || -L "$backup_path/$SERVICE_NAME.service" ]]; then
         if ! cp -aT --remove-destination -- "$backup_path/$SERVICE_NAME.service" "$SERVICE_FILE"; then
             warn "无法恢复服务单元"
@@ -598,7 +611,7 @@ rollback() {
         warn "文件回滚未完成，请检查备份目录: $backup_path"
         return 1
     fi
-    if [[ "$service_was_active" == true ]]; then
+    if [[ "$service_was_active" == true ]] && { [[ "$start_attempted" == true ]] || ! systemctl is-active --quiet "$SERVICE_NAME"; }; then
         start_service || { warn "文件已回滚，但原服务启动失败"; return 1; }
     fi
     ok "回滚完成"

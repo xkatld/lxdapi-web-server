@@ -25,17 +25,17 @@ for ((int = 0; int < ${#REGEX[@]}; int++)); do
 done
 
 if [[ "$SYSTEM" != "Debian" && "$SYSTEM" != "Ubuntu" ]]; then
-    echo -e "${RED}[ERR]${NC} 此脚本仅支持 Debian 和 Ubuntu 系统"
+    echo -e "${RED}[错误]${NC} 此脚本仅支持 Debian 和 Ubuntu 系统"
     exit 1
 fi
 
 log() { echo -e "$1"; }
-ok() { log "${GREEN}[OK]${NC} $1"; }
-info() { log "${BLUE}[INFO]${NC} $1"; }
-warn() { log "${YELLOW}[WARN]${NC} $1"; }
-err() { log "${RED}[ERR]${NC} $1"; exit 1; }
+ok() { log "${GREEN}[正确]${NC} $1"; }
+info() { log "${BLUE}[提示]${NC} $1"; }
+warn() { log "${YELLOW}[注意]${NC} $1"; }
+err() { log "${RED}[错误]${NC} $1"; exit 1; }
 
-reading() { read -rp "$(echo -e "${GREEN}$1${NC}")" "$2"; }
+reading() { IFS= read -rp "$(echo -e "${GREEN}$1${NC}")" "$2"; }
 
 install_package() {
     package_name=$1
@@ -71,6 +71,7 @@ install_base_packages() {
 }
 
 deploy_lxdapi() {
+    local existing_link
     info "检测系统架构..."
     sys_arch=$(uname -m)
     case $sys_arch in
@@ -86,7 +87,7 @@ deploy_lxdapi() {
             err "不支持的架构: $sys_arch"
             ;;
     esac
-    
+
     while true; do
         reading "请选择下载源 github/gitee [github]：" download_source
         download_source=${download_source:-github}
@@ -96,7 +97,7 @@ deploy_lxdapi() {
             warn "请输入 github 或 gitee"
         fi
     done
-    
+
     if [[ "$download_source" == "github" ]]; then
         latest_tag=$(curl -s https://api.github.com/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
         base_url="https://github.com/xkatld/lxdapi-web-server/releases/download"
@@ -104,22 +105,22 @@ deploy_lxdapi() {
         latest_tag=$(curl -s https://gitee.com/api/v5/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
         base_url="https://gitee.com/xkatld/lxdapi-web-server/releases/download"
     fi
-    
+
     if [ -z "$latest_tag" ]; then
         err "无法获取最新版本信息"
     fi
-    
+
     info "最新版本: $latest_tag"
     reading "请输入安装版本 [$latest_tag]：" install_version
     install_version=${install_version:-$latest_tag}
     [[ "$install_version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && "$install_version" != *..* ]] || err "安装版本号无效"
     ok "安装版本: $install_version"
-    
+
     download_url="${base_url}/${install_version}/lxdapi-linux-${arch}.tar.gz"
-    
+
     info "下载 lxdapi..."
     info "下载地址: $download_url"
-    
+
     temp_file=$(mktemp) || err "无法创建临时文件"
     if wget -nv --show-progress --timeout=30 --tries=1 -O "$temp_file" "$download_url" 2>&1; then
         ok "下载完成"
@@ -127,7 +128,7 @@ deploy_lxdapi() {
         rm -f "$temp_file"
         err "下载失败"
     fi
-    
+
     info "解压到 /opt/lxdapi..."
     if [ -L /opt/lxdapi ] || ! install -d -o root -g root -m 0700 /opt/lxdapi; then
         rm -f "$temp_file"
@@ -193,42 +194,42 @@ check_config_placeholders() {
 
 configure_lxdapi() {
     info "配置 lxdapi..."
-    
+
     config_file="/opt/lxdapi/configs/config.yaml"
-    
+
     if [[ ! -f "$config_file" || -L "$config_file" || -L /opt/lxdapi || -L /opt/lxdapi/configs ]]; then
         err "配置文件不存在: $config_file"
     fi
-    
+
     reading "请输入服务端口 [8443]：" server_port
     server_port=${server_port:-8443}
-    
+
     reading "请输入API密钥 [随机生成]：" api_hash
     if [ -z "$api_hash" ]; then
         api_hash=$(openssl rand -hex 16)
         ok "API密钥已生成: $api_hash"
     fi
-    
+
     reading "请输入管理员用户名 [admin]：" admin_user
     admin_user=${admin_user:-admin}
-    
+
     reading "请输入管理员密码 [随机生成]：" admin_pass
     if [ -z "$admin_pass" ]; then
         admin_pass=$(openssl rand -hex 8)
         ok "管理员密码已生成: $admin_pass"
     fi
-    
+
     session_secret=$(openssl rand -hex 16)
-    
+
     reading "请输入流量采集间隔秒数 [20]：" traffic_interval
     traffic_interval=${traffic_interval:-20}
-    
+
     reading "请输入流量批量更新数量 [10]：" traffic_batch_size
     traffic_batch_size=${traffic_batch_size:-10}
-    
+
     reading "请输入任务自动清理天数 [7]：" auto_cleanup_days
     auto_cleanup_days=${auto_cleanup_days:-7}
-   
+
     reading "是否启用 Nginx 反向代理插件？ y/n [y]：" nginx_enabled
     nginx_enabled=${nginx_enabled:-y}
     if [[ "$nginx_enabled" =~ ^[yY]$ ]]; then
@@ -349,6 +350,7 @@ EOF
     db_type="sqlite"
 
     info "写入配置文件..."
+    [[ "$server_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( server_port <= 65535 )) || err "服务端口无效"
     chown root:root "$config_file" && chmod 0600 "$config_file" || err "无法收紧配置文件权限"
     replace_config_value __SERVER_PORT__ "$server_port"
     replace_config_value __API_HASH__ "$api_hash" string
@@ -379,21 +381,21 @@ EOF
     replace_config_value __NGINX_ENABLED__ "$nginx_enabled_value"
     replace_config_value __ACME_ENABLED__ "$acme_enabled_value"
     check_config_placeholders "$config_file"
-   
+
     ok "配置文件已更新 (已固定 SQLite & Memory 模式)"
    }
 
 setup_lxdapi_service() {
     info "配置 lxdapi 系统服务..."
-    
+
     config_file="/opt/lxdapi/configs/config.yaml"
     if [[ ! -f "$config_file" || -L "$config_file" || -L /opt/lxdapi || -L /opt/lxdapi/configs ]]; then
         err "配置文件不存在: $config_file"
     fi
-    
+
     check_config_placeholders "$config_file"
     nft --version >/dev/null 2>&1 || err "无法执行 nft 命令"
-    
+
     sys_arch=$(uname -m)
     case $sys_arch in
         x86_64)
@@ -406,9 +408,9 @@ setup_lxdapi_service() {
             err "不支持的架构: $sys_arch"
             ;;
     esac
-    
+
     service_file="/etc/systemd/system/lxdapi.service"
-    
+
     [ ! -L "$service_file" ] || err "服务单元不能是符号链接"
     cat > "$service_file" << EOF
 [Unit]
@@ -432,19 +434,19 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 EOF
-    
+
     [ "$?" -eq 0 ] || err "无法写入服务单元"
     ok "服务文件已创建: $service_file"
-    
+
     systemctl daemon-reload && systemctl enable lxdapi && systemctl start lxdapi || err "无法启动 lxdapi 服务"
-    
+
     info "等待服务启动..."
     for i in {1..10}; do
         printf "\r[%-10s] %d/10s" "$(printf '#%.0s' $(seq 1 $i))" "$i"
         sleep 1
     done
     echo
-    
+
     if systemctl is-active --quiet lxdapi; then
         ok "lxdapi 服务已启动"
     else
@@ -461,7 +463,7 @@ main() {
     echo "        by Github-xkatld"
     echo "========================================"
     echo
-    
+
     echo "======== 步骤 1/5: 基础软件包安装 ========"
     reading "是否安装其余基础软件包？nftables 为必装依赖，输入 y 或 n [y]：" step1_confirm
     step1_confirm=${step1_confirm:-y}

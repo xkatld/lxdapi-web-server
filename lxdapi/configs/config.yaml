@@ -1,47 +1,28 @@
 system:
-
   server:
-
     host: "0.0.0.0"
-
     port: __SERVER_PORT__
-
     mode: "release"
-
     tls:
-
       enabled: true
-
       cert_file: "certs/server.crt"
-
       key_file: "certs/server.key"
-
       auto_generate: true
-
   security:
-
     api_hash: "__API_HASH__"
-
   logger:
-
     level: "release"
-
     colorful: true
-
   database:
-
     type: "__DB_TYPE__"
-
     sqlite:
       path: "lxdapi.db"
-
     mysql:
       host: "__MYSQL_HOST__"
       port: __MYSQL_PORT__
       user: "__MYSQL_USER__"
       password: "__MYSQL_PASSWORD__"
       database: "__MYSQL_DATABASE__"
-
     postgres:
       host: "__POSTGRES_HOST__"
       port: __POSTGRES_PORT__
@@ -51,35 +32,22 @@ system:
       sslmode: "__POSTGRES_SSLMODE__"
 
 lxc:
-
   socket: "/var/snap/lxd/common/lxd/unix.socket"
-
   timeout: 300
-
   default_storage: "default"
 
 traffic:
-
   enabled: true
-
   interval: __TRAFFIC_INTERVAL__
-
   batch_size: __TRAFFIC_BATCH_SIZE__
 
 task:
-
   enabled: true
-
   backend: "__TASK_BACKEND__"
-
   workers: 4
-
   queue_size: 1000
-
   timeout: 600
-
   auto_cleanup_days: __AUTO_CLEANUP_DAYS__
-
   redis:
     host: "__REDIS_HOST__"
     port: __REDIS_PORT__
@@ -87,17 +55,12 @@ task:
     db: __REDIS_DB__
 
 admin:
-
   enabled: true
-
   username: "__ADMIN_USER__"
-
   password: "__ADMIN_PASS__"
-
   session_secret: "__SESSION_SECRET__"
 
 plugins:
-
   nginx:
     enabled: __NGINX_ENABLED__
   acme:

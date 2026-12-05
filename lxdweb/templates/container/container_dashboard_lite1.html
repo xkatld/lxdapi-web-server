@@ -20,7 +20,6 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     {{end}}
     <script src="https://code.iconify.design/3/3.1.0/iconify.min.js"></script>
-    <!-- Font: Inter -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -97,14 +96,12 @@
 <body class="min-h-screen flex flex-col text-gray-800">
     {{template "container/container_toast.html"}}
     
-    <!-- Background Image Handling -->
     <div class="fixed inset-0 z-[-1]" style="{{if .BgImage}}background-image: url('{{.BgImage}}'); background-size: cover; background-position: center;{{else}}background-color: #f3f4f6;{{end}}">
         {{if .BgImage}}<div class="absolute inset-0 bg-gray-50/90 backdrop-blur-sm"></div>{{end}}
     </div>
 
     <div class="container mx-auto px-3 sm:px-4 py-4 sm:py-6 max-w-7xl flex-1 flex flex-col gap-4 sm:gap-6">
         
-        <!-- Container Info Card -->
         <div class="content-box rounded-xl p-3 sm:p-4 border border-gray-200 shadow-sm">
             <div class="flex flex-row items-center justify-between gap-3">
                 <div class="flex items-center gap-3">
@@ -125,7 +122,6 @@
             </div>
         </div>
 
-        <!-- Container Operations Card -->
         <div class="content-box rounded-xl p-3 sm:p-4 border border-gray-200 shadow-sm">
             <h2 class="text-sm sm:text-base font-bold text-gray-800 mb-3">容器操作</h2>
             <div class="flex flex-wrap gap-2">
@@ -153,7 +149,6 @@
             </div>
         </div>
 
-        <!-- Navigation Tabs -->
         <div class="flex overflow-x-auto pb-2 gap-2 no-scrollbar">
             <button id="infoTabBtn" onclick="switchTab('info')" class="nav-tab-active px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-medium transition-all whitespace-nowrap flex items-center gap-1 sm:gap-2">
                 <span class="iconify" data-icon="heroicons:chart-bar"></span> 资源监控
@@ -175,14 +170,10 @@
             </button>
         </div>
 
-        <!-- Main Content Area -->
         <div id="tabContent">
             
-            <!-- Dashboard / Info Tab -->
             <div id="infoTab" class="space-y-4 sm:space-y-6">
-                <!-- Network Cards -->
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
-                    <!-- IPv4 -->
                     <div class="content-box rounded-xl p-3 sm:p-4 border border-gray-200 shadow-sm relative overflow-hidden group flex flex-col justify-between">
                         <div class="absolute top-0 right-0 p-3 opacity-10 group-hover:opacity-20 transition">
                             <span class="iconify w-16 h-16 text-blue-600" data-icon="heroicons:globe-alt"></span>
@@ -190,7 +181,6 @@
                         <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-1">内网 IPv4</p>
                         <p id="containerIPv4" class="text-xs sm:text-sm font-mono font-medium text-gray-800 break-all">-</p>
                     </div>
-                    <!-- IPv6 -->
                     <div class="content-box rounded-xl p-3 sm:p-4 border border-gray-200 shadow-sm relative overflow-hidden group flex flex-col justify-between">
                          <div class="absolute top-0 right-0 p-3 opacity-10 group-hover:opacity-20 transition">
                             <span class="iconify w-16 h-16 text-purple-600" data-icon="heroicons:globe-asia-australia"></span>
@@ -198,7 +188,6 @@
                         <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-1">内网 IPv6</p>
                         <p id="containerIPv6" class="text-xs sm:text-sm font-mono font-medium text-gray-800 break-all">-</p>
                     </div>
-                     <!-- Access Code -->
                     <div class="content-box rounded-xl p-3 sm:p-4 border border-gray-200 shadow-sm relative overflow-hidden group flex flex-col justify-between">
                          <div class="absolute top-0 right-0 p-3 opacity-10 group-hover:opacity-20 transition">
                             <span class="iconify w-16 h-16 text-gray-600" data-icon="heroicons:key"></span>
@@ -213,7 +202,6 @@
                     </div>
                 </div>
 
-                <!-- Resources Grid -->
                 <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                     <div class="content-box rounded-xl p-3 sm:p-4 border border-gray-200 shadow-sm">
                         <div class="flex items-center gap-2 mb-2">
@@ -245,7 +233,6 @@
                     </div>
                 </div>
 
-                <!-- Charts -->
                 <div class="content-box rounded-xl border border-gray-200 shadow-sm p-4 sm:p-5">
                     <h3 class="text-base font-bold text-gray-800 mb-4 flex items-center gap-2">
                         <span class="iconify text-blue-500" data-icon="heroicons:presentation-chart-line"></span> 资源趋势
@@ -271,7 +258,6 @@
                 </div>
             </div>
 
-            <!-- IPv4 Pool Tab -->
             <div id="ipv4PoolTab" style="display: none;">
                 <div class="content-box rounded-xl border border-gray-200 shadow-sm p-4 sm:p-6">
                     <div class="flex justify-between items-center mb-4 sm:mb-6">
@@ -289,7 +275,6 @@
                 </div>
             </div>
 
-            <!-- IPv4 Mapping Tab -->
             <div id="ipv4MappingTab" style="display: none;">
                 <div class="content-box rounded-xl border border-gray-200 shadow-sm p-4 sm:p-6">
                     <div class="flex justify-between items-center mb-4 sm:mb-6">
@@ -307,7 +292,6 @@
                 </div>
             </div>
 
-            <!-- IPv6 Pool Tab -->
             <div id="ipv6PoolTab" style="display: none;">
                 <div class="content-box rounded-xl border border-gray-200 shadow-sm p-4 sm:p-6">
                     <div class="flex justify-between items-center mb-4 sm:mb-6">
@@ -325,7 +309,6 @@
                 </div>
             </div>
 
-            <!-- IPv6 Mapping Tab -->
             <div id="ipv6MappingTab" style="display: none;">
                  <div class="content-box rounded-xl border border-gray-200 shadow-sm p-4 sm:p-6">
                     <div class="flex justify-between items-center mb-4 sm:mb-6">
@@ -343,7 +326,6 @@
                 </div>
             </div>
 
-            <!-- Reverse Proxy Tab -->
             <div id="reverseProxyTab" style="display: none;">
                  <div class="content-box rounded-xl border border-gray-200 shadow-sm p-4 sm:p-6">
                     <div class="flex justify-between items-center mb-4 sm:mb-6">
@@ -363,9 +345,7 @@
         </div>
     </div>
 
-    <!-- Modals (Preserving IDs and structure for JS compatibility) -->
     
-    <!-- Add IPv4 Pool Modal -->
     <dialog id="addIPv4PoolModal" class="modal">
         <div class="modal-box">
             <h3 class="font-bold text-lg mb-4">申请公网 IPv4</h3>
@@ -383,7 +363,6 @@
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
     </dialog>
 
-    <!-- Add IPv4 Mapping Modal -->
     <dialog id="addIPv4MappingModal" class="modal">
         <div class="modal-box">
             <h3 class="font-bold text-lg mb-4">添加端口映射规则</h3>
@@ -418,7 +397,6 @@
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
     </dialog>
 
-    <!-- Add IPv6 Pool Modal -->
     <dialog id="addIPv6PoolModal" class="modal">
         <div class="modal-box">
             <h3 class="font-bold text-lg mb-4">申请公网 IPv6</h3>
@@ -436,7 +414,6 @@
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
     </dialog>
 
-    <!-- Add IPv6 Mapping Modal -->
     <dialog id="addIPv6MappingModal" class="modal">
         <div class="modal-box">
             <h3 class="font-bold text-lg mb-4">添加 IPv6 端口映射</h3>
@@ -475,7 +452,6 @@
 
 
 
-    <!-- Reverse Proxy Modal -->
     <dialog id="addReverseProxyModal" class="modal">
         <div class="modal-box">
             <h3 class="font-bold text-lg mb-4">添加域名绑定</h3>
@@ -603,7 +579,6 @@
 
     {{template "container/container_footer.html" .}}
 
-    <!-- JS Logic -->
     {{if .UseLocalCDN}}
     <script src="/static/js/marked.min.js"></script>
     <script src="/static/js/dompurify.min.js"></script>

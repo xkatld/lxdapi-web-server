@@ -1,4 +1,3 @@
-# Binary files
 lxdapi-amd64
 lxdapi-arm64
 cmd/lxdapi/templates/
@@ -9,3 +8,4 @@ zjmf-n/
 lxdapi/release/
 AGENTS.md
 lxdapi-gh/
+.allcodebot*

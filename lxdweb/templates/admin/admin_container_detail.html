@@ -1333,7 +1333,6 @@
         }
 
         function renderIPv4MappingBindings(mappings) {
-            // 按端口对分组
             const groups = {};
             mappings.forEach(m => {
                 const key = `${m.public_port}-${m.container_port}-${m.protocol}`;
@@ -1483,7 +1482,6 @@
         }
 
         function renderIPv6MappingBindings(mappings) {
-            // 按端口对分组
             const groups = {};
             mappings.forEach(m => {
                 const key = `${m.public_port}-${m.container_port}-${m.protocol}`;
