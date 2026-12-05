@@ -32,6 +32,10 @@ func CreateContainer(c *gin.Context) {
 		response.Error(c, 400, "参数错误: "+err.Error())
 		return
 	}
+	if err := service.ValidateContainerRemark(req.Remark); err != nil {
+		response.Error(c, 400, err.Error())
+		return
+	}
 
 	if err := lxc.ValidateContainerName(req.Name); err != nil {
 		response.Error(c, 400, err.Error())
@@ -308,6 +312,12 @@ func UpdateContainerConfig(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, 400, "参数错误: "+err.Error())
 		return
+	}
+	if req.Remark != nil {
+		if err := service.ValidateContainerRemark(*req.Remark); err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
 	}
 
 	if (req.CPU != nil && *req.CPU < 0) ||

@@ -318,6 +318,12 @@ func UpdateContainerConfig(c *gin.Context) {
 		response.Error(c, 400, "参数错误")
 		return
 	}
+	if req.Remark != nil {
+		if err := service.ValidateContainerRemark(*req.Remark); err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+	}
 
 	params := map[string]interface{}{
 		"container_name": name,
@@ -497,8 +503,8 @@ func UpdateContainerRemark(c *gin.Context) {
 		return
 	}
 
-	if len(req.Remark) > 20 {
-		response.Error(c, 400, "备注长度不能超过20个字符")
+	if err := service.ValidateContainerRemark(req.Remark); err != nil {
+		response.Error(c, 400, err.Error())
 		return
 	}
 

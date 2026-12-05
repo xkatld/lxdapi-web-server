@@ -1285,7 +1285,7 @@
                         templates.forEach(t => {
                             const label = t.alias || t.fingerprint.substring(0, 12);
                             const osInfo = t.os && t.release ? ` (${t.os} ${t.release})` : '';
-                            options += `<option value="${t.alias || t.fingerprint}">${label}${osInfo}</option>`;
+                            options += `<option value="${escapeHtml(t.alias || t.fingerprint)}">${escapeHtml(label)}${escapeHtml(osInfo)}</option>`;
                         });
                         $('#reinstallImage').html(options);
                     }
@@ -1461,10 +1461,10 @@
                     '<span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded-full">已分配</span>';
                 const createTime = createdAt ? new Date(createdAt).toLocaleString('zh-CN') : '-';
                 const releaseBtn = ipPoolSettings.allow_user_release_ipv4 ? 
-                    `<button onclick="deleteIPv4Pool('${ipEncoded}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button>` :
+                    `<button onclick="deleteIPv4Pool(${escapeHtml(JSON.stringify(ipEncoded))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button>` :
                     `<span class="px-2 py-1 text-xs text-gray-400">无权限</span>`;
                 html += `<tr class="bg-gray-50">
-                    <td><code class="text-xs font-mono text-gray-700">${ipAddress}</code></td>
+                    <td><code class="text-xs font-mono text-gray-700">${escapeHtml(ipAddress)}</code></td>
                     <td>${statusBadge}</td>
                     <td><span class="text-xs text-gray-600">${createTime}</span></td>
                     <td>${releaseBtn}</td>
@@ -1554,22 +1554,22 @@
                     <div class="border border-gray-200 rounded-lg p-3 bg-gray-50">
                         <div class="flex items-center justify-between mb-2">
                             <div class="flex items-center gap-3 flex-wrap">
-                                <span class="text-base font-medium text-gray-800 font-mono">${publicPortText} → ${containerPortText}</span>
-                                <span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded">${protocolText}</span>
+                                <span class="text-base font-medium text-gray-800 font-mono">${escapeHtml(publicPortText)} → ${escapeHtml(containerPortText)}</span>
+                                <span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded">${escapeHtml(protocolText)}</span>
                                 ${isPortRange ? `<span class="px-2 py-0.5 text-xs font-medium text-purple-700 bg-purple-100 rounded">${portCount}个端口</span>` : ''}
                                 <span class="text-xs text-gray-500">${ipCount}个公网IP</span>
                             </div>
-                            <button onclick="deleteIPv4Mapping('${idsStr}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
+                            <button onclick="deleteIPv4Mapping(${escapeHtml(JSON.stringify(idsStr))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
                         </div>
-                        ${group.description ? `<p class="text-xs text-gray-600 mb-2">${group.description}</p>` : ''}
+                        ${group.description ? `<p class="text-xs text-gray-600 mb-2">${escapeHtml(group.description)}</p>` : ''}
                         <details class="text-xs">
                             <summary class="cursor-pointer text-blue-600 hover:text-blue-700">查看关联的公网IP</summary>
                             <div class="mt-2 pl-4 space-y-1">
                                 ${group.ips.map(ip => `
                                     <div class="flex items-center gap-2 text-gray-700">
                                         <span class="w-2 h-2 bg-green-500 rounded-full"></span>
-                                        <code class="text-xs">${ip.ip}</code>
-                                        <span class="text-gray-400">${ip.interface}</span>
+                                        <code class="text-xs">${escapeHtml(ip.ip)}</code>
+                                        <span class="text-gray-400">${escapeHtml(ip.interface)}</span>
                                     </div>
                                 `).join('')}
                             </div>
@@ -1719,10 +1719,10 @@
                     '<span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded-full">已分配</span>';
                 const createTime = createdAt ? new Date(createdAt).toLocaleString('zh-CN') : '-';
                 const releaseBtn = ipPoolSettings.allow_user_release_ipv6 ? 
-                    `<button onclick="deleteIPv6Pool('${ipEncoded}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button>` :
+                    `<button onclick="deleteIPv6Pool(${escapeHtml(JSON.stringify(ipEncoded))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button>` :
                     `<span class="px-2 py-1 text-xs text-gray-400">无权限</span>`;
                 html += `<tr class="bg-gray-50">
-                    <td><code class="text-xs font-mono text-gray-700">${ipAddress}</code></td>
+                    <td><code class="text-xs font-mono text-gray-700">${escapeHtml(ipAddress)}</code></td>
                     <td>${statusBadge}</td>
                     <td><span class="text-xs text-gray-600">${createTime}</span></td>
                     <td>${releaseBtn}</td>
@@ -1813,22 +1813,22 @@
                     <div class="border border-gray-200 rounded-lg p-3 bg-gray-50">
                         <div class="flex items-center justify-between mb-2">
                             <div class="flex items-center gap-3 flex-wrap">
-                                <span class="text-base font-medium text-gray-800 font-mono">${publicPortText} → ${containerPortText}</span>
-                                <span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded">${protocolText}</span>
+                                <span class="text-base font-medium text-gray-800 font-mono">${escapeHtml(publicPortText)} → ${escapeHtml(containerPortText)}</span>
+                                <span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded">${escapeHtml(protocolText)}</span>
                                 ${isPortRange ? `<span class="px-2 py-0.5 text-xs font-medium text-purple-700 bg-purple-100 rounded">${portCount}个端口</span>` : ''}
                                 <span class="text-xs text-gray-500">${ipCount}个公网IPv6</span>
                             </div>
-                            <button onclick="deleteIPv6Mapping('${idsStr}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
+                            <button onclick="deleteIPv6Mapping(${escapeHtml(JSON.stringify(idsStr))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
                         </div>
-                        ${group.description ? `<p class="text-xs text-gray-600 mb-2">${group.description}</p>` : ''}
+                        ${group.description ? `<p class="text-xs text-gray-600 mb-2">${escapeHtml(group.description)}</p>` : ''}
                         <details class="text-xs">
                             <summary class="cursor-pointer text-blue-600 hover:text-blue-700">查看关联的公网IPv6</summary>
                             <div class="mt-2 pl-4 space-y-1">
                                 ${group.ips.map(ip => `
                                     <div class="flex items-center gap-2 text-gray-700">
                                         <span class="w-2 h-2 bg-green-500 rounded-full"></span>
-                                        <code class="text-xs">${ip.ip}</code>
-                                        <span class="text-gray-400">${ip.interface}</span>
+                                        <code class="text-xs">${escapeHtml(ip.ip)}</code>
+                                        <span class="text-gray-400">${escapeHtml(ip.interface)}</span>
                                     </div>
                                 `).join('')}
                             </div>
@@ -2072,12 +2072,12 @@
                     : '<span class="px-2 py-0.5 text-xs font-medium text-yellow-700 bg-yellow-100 rounded-full">禁用</span>';
                 
                 html += `<tr class="hover">
-                    <td><code class="text-xs font-mono text-gray-700">${r.domain}</code></td>
+                    <td><code class="text-xs font-mono text-gray-700">${escapeHtml(r.domain)}</code></td>
                     <td>${protocolBadge}</td>
-                    <td><span class="text-xs text-gray-700">${r.target_port}</span></td>
+                    <td><span class="text-xs text-gray-700">${escapeHtml(r.target_port)}</span></td>
                     <td>${sslBadge}</td>
                     <td>${statusBadge}</td>
-                    <td><button onclick="deleteReverseProxy(${r.id})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button></td>
+                    <td><button onclick="deleteReverseProxy(${Number(r.id)})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button></td>
                 </tr>`;
             });
             html += '</tbody></table></div>';

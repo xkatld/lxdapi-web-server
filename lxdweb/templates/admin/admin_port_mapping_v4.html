@@ -303,23 +303,23 @@
                         'tcp': '<span class="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-100 rounded">TCP</span>',
                         'udp': '<span class="px-2 py-1 text-xs font-medium text-green-700 bg-green-100 rounded">UDP</span>',
                         'both': '<span class="px-2 py-1 text-xs font-medium text-purple-700 bg-purple-100 rounded">TCP/UDP</span>'
-                    }[mapping.protocol] || mapping.protocol;
+                    }[mapping.protocol] || escapeHtml(mapping.protocol);
 
                     html += `
                     <tr class="hover">
                         <td>
-                            <input type="checkbox" class="mapping-checkbox checkbox checkbox-xs" value="${mapping.id}" onchange="updateBatchButtons()">
+                            <input type="checkbox" class="mapping-checkbox checkbox checkbox-xs" value="${escapeHtml(mapping.id)}" onchange="updateBatchButtons()">
                         </td>
-                        <td class="font-mono text-gray-500">#${mapping.id}</td>
-                        <td class="font-medium text-gray-900">${mapping.container_name || '-'}</td>
-                        <td class="font-mono text-gray-700">${mapping.public_ip}:${mapping.public_port}</td>
-                        <td class="font-mono text-gray-700">${mapping.container_ip}:${mapping.container_port}</td>
+                        <td class="font-mono text-gray-500">#${escapeHtml(mapping.id)}</td>
+                        <td class="font-medium text-gray-900">${escapeHtml(mapping.container_name || '-')}</td>
+                        <td class="font-mono text-gray-700">${escapeHtml(mapping.public_ip)}:${escapeHtml(mapping.public_port)}</td>
+                        <td class="font-mono text-gray-700">${escapeHtml(mapping.container_ip)}:${escapeHtml(mapping.container_port)}</td>
                         <td>${protocolBadge}</td>
-                        <td class="text-gray-600">${mapping.interface || '-'}</td>
-                        <td class="text-gray-600">${mapping.description || '-'}</td>
+                        <td class="text-gray-600">${escapeHtml(mapping.interface || '-')}</td>
+                        <td class="text-gray-600">${escapeHtml(mapping.description || '-')}</td>
                         <td class="text-gray-500">${mapping.created_at ? new Date(mapping.created_at).toLocaleString('zh-CN') : '-'}</td>
                         <td>
-                            <button onclick="deleteMapping(${mapping.id})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
+                            <button onclick="deleteMapping(${Number(mapping.id)})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
                         </td>
                     </tr>
                 `;
@@ -457,9 +457,9 @@
                     const protocolText = item.protocol === 'tcp' ? 'TCP' : item.protocol === 'udp' ? 'UDP' : 'TCP/UDP';
                     html += `
                     <tr>
-                        <td class="text-xs">${item.interface}</td>
-                        <td class="text-xs font-mono">${item.ip}</td>
-                        <td class="text-xs font-mono">${item.display_ip}</td>
+                        <td class="text-xs">${escapeHtml(item.interface)}</td>
+                        <td class="text-xs font-mono">${escapeHtml(item.ip)}</td>
+                        <td class="text-xs font-mono">${escapeHtml(item.display_ip)}</td>
                         <td class="text-xs">${protocolText}</td>
                         <td class="text-right">
                             <button onclick="removeIPPoolItem(${index})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>

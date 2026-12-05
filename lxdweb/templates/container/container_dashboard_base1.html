@@ -721,7 +721,7 @@
                 }
                 iconClass = 'from-red-500 to-red-600';
             } else {
-                statusHtml = `<div class="badge badge-warning gap-2">${status || '未知'}</div>`;
+                statusHtml = `<div class="badge badge-warning gap-2">${escapeHtml(status || '未知')}</div>`;
             }
             if (trafficLocked && status !== 'frozen') {
                 statusHtml += '<div class="badge badge-error gap-2 text-white ml-1">流量锁定</div>';
@@ -925,9 +925,9 @@
                                 ? '<span class="px-2 py-0.5 text-xs font-medium text-green-600 border border-green-500 content-box rounded-full">已绑定</span>' 
                                 : '<span class="px-2 py-0.5 text-xs font-medium text-blue-600 border border-blue-500 content-box rounded-full">已分配</span>';
                             const releaseBtn = ipPoolSettings.allow_container_release_ipv4 ? 
-                                `<td><button onclick="deleteIPv4Pool('${ipEncoded}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button></td>` : '';
+                                `<td><button onclick="deleteIPv4Pool(${escapeHtml(JSON.stringify(ipEncoded))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button></td>` : '';
                             html += `<tr>
-                                <td><div class="font-mono">${i.IPAddress || i.ip_address}</div></td>
+                                <td><div class="font-mono">${escapeHtml(i.IPAddress || i.ip_address)}</div></td>
                                 <td>${statusBadge}</td>
                                 ${releaseBtn}
                             </tr>`;
@@ -1050,14 +1050,14 @@
                             
                             html += `<tr>
                                 <td>
-                                    <div class="font-mono font-bold">${publicPortText} → ${containerPortText}</div>
-                                    ${ipDisplay ? `<div class="text-xs text-gray-500">绑定公网IP: ${ipDisplay}</div>` : ''}
-                                    ${group.description ? `<div class="text-xs text-gray-500">${group.description}</div>` : ''}
+                                    <div class="font-mono font-bold">${escapeHtml(publicPortText)} → ${escapeHtml(containerPortText)}</div>
+                                    ${ipDisplay ? `<div class="text-xs text-gray-500">绑定公网IP: ${escapeHtml(ipDisplay)}</div>` : ''}
+                                    ${group.description ? `<div class="text-xs text-gray-500">${escapeHtml(group.description)}</div>` : ''}
                                 </td>
-                                <td>${protocolDisplay}</td>
+                                <td>${escapeHtml(protocolDisplay)}</td>
                                 <td>${portCount}</td>
                                 <td class="text-right">
-                                    <button onclick="deleteIPv4MappingGroup('${idsStr}')" class="btn btn-xs btn-outline btn-error content-box">删除</button>
+                                    <button onclick="deleteIPv4MappingGroup(${escapeHtml(JSON.stringify(idsStr))})" class="btn btn-xs btn-outline btn-error content-box">删除</button>
                                 </td>
                             </tr>`;
                         });
@@ -1119,9 +1119,9 @@
                       ? '<span class="px-2 py-0.5 text-xs font-medium text-green-600 border border-green-500 content-box rounded-full">已绑定</span>' 
                       : '<span class="px-2 py-0.5 text-xs font-medium text-blue-600 border border-blue-500 content-box rounded-full">已分配</span>';
                   const releaseBtn = ipPoolSettings.allow_container_release_ipv6 ? 
-                      `<td><button onclick="deleteIPv6Pool('${ipEncoded}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button></td>` : '';
+                      `<td><button onclick="deleteIPv6Pool(${escapeHtml(JSON.stringify(ipEncoded))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button></td>` : '';
                   html += `<tr>
-                      <td><div class="font-mono text-xs">${i.IPAddress || i.ip_address}</div></td>
+                      <td><div class="font-mono text-xs">${escapeHtml(i.IPAddress || i.ip_address)}</div></td>
                       <td>${statusBadge}</td>
                       ${releaseBtn}
                   </tr>`;
@@ -1235,14 +1235,14 @@
                   
                   html += `<tr>
                       <td>
-                          <div class="font-mono font-bold">${publicPortText} → ${containerPortText}</div>
-                          ${ipDisplay ? `<div class="text-xs text-gray-500">绑定公网IP: ${ipDisplay}</div>` : ''}
-                          ${group.description ? `<div class="text-xs text-gray-500">${group.description}</div>` : ''}
+                          <div class="font-mono font-bold">${escapeHtml(publicPortText)} → ${escapeHtml(containerPortText)}</div>
+                          ${ipDisplay ? `<div class="text-xs text-gray-500">绑定公网IP: ${escapeHtml(ipDisplay)}</div>` : ''}
+                          ${group.description ? `<div class="text-xs text-gray-500">${escapeHtml(group.description)}</div>` : ''}
                       </td>
-                      <td>${protocolDisplay}</td>
+                      <td>${escapeHtml(protocolDisplay)}</td>
                       <td>${portCount}</td>
                       <td class="text-right">
-                          <button onclick="delete${type==='v4'?'IPv4':'IPv6'}MappingGroup('${idsStr}')" class="btn btn-xs btn-outline btn-error content-box">删除</button>
+                          <button onclick="delete${type==='v4'?'IPv4':'IPv6'}MappingGroup(${escapeHtml(JSON.stringify(idsStr))})" class="btn btn-xs btn-outline btn-error content-box">删除</button>
                       </td>
                   </tr>`;
              });
@@ -1298,10 +1298,10 @@
                       ? '<span class="px-2 py-0.5 text-xs font-medium text-green-600 border border-green-500 content-box rounded-full">开启</span>' 
                       : '<span class="px-2 py-0.5 text-xs font-medium text-gray-700 bg-gray-100 rounded-full">关闭</span>';
                   html += `<tr>
-                      <td><a href="${r.protocol}://${r.domain}" target="_blank" class="link link-primary font-mono text-xs">${r.domain}</a></td>
-                      <td>${r.target_port}</td>
+                      <td><a href="${r.protocol === 'https' ? 'https' : 'http'}://${escapeHtml(r.domain)}" target="_blank" rel="noopener" class="link link-primary font-mono text-xs">${escapeHtml(r.domain)}</a></td>
+                      <td>${escapeHtml(r.target_port)}</td>
                       <td>${sslBadge}</td>
-                      <td class="text-right"><button onclick="deleteReverseProxy(${r.id})" class="btn btn-xs btn-outline btn-error content-box">删除</button></td>
+                      <td class="text-right"><button onclick="deleteReverseProxy(${Number(r.id)})" class="btn btn-xs btn-outline btn-error content-box">删除</button></td>
                   </tr>`;
              });
              html += '</tbody></table></div>';

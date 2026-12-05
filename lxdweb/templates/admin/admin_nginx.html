@@ -271,15 +271,15 @@
             
             if (status && status.running === true) {
                 const version = status.version || '未知';
-                statusText.html(`Nginx ${version} 运行中`);
+                statusText.text(`Nginx ${version} 运行中`);
                 statusText.removeClass('text-gray-700').addClass('text-green-700');
                 const proxies = status.active_proxies || 0;
                 const uptime = status.uptime || '刚启动';
-                details.html(`活跃规则: ${proxies} | 运行时间: ${uptime}`);
+                details.text(`活跃规则: ${proxies} | 运行时间: ${uptime}`);
             } else {
-                statusText.html('Nginx 已停止');
+                statusText.text('Nginx 已停止');
                 statusText.removeClass('text-green-700').addClass('text-gray-700');
-                details.html('服务未运行');
+                details.text('服务未运行');
             }
         }
 
@@ -527,8 +527,8 @@
                         <td class="text-gray-500">${proxy.created_at ? new Date(proxy.created_at).toLocaleString('zh-CN') : '-'}</td>
                         <td>
                             <div class="flex gap-1">
-                                <button onclick="editProxy(${proxy.id})" class="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition">编辑</button>
-                                <button onclick="deleteProxy(${proxy.id})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
+                                <button onclick="editProxy(${Number(proxy.id)})" class="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition">编辑</button>
+                                <button onclick="deleteProxy(${Number(proxy.id)})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
                             </div>
                         </td>
                     </tr>
@@ -824,7 +824,7 @@
                 '"': '&quot;',
                 "'": '&#039;'
             };
-            return String(text || '').replace(/[&<>"']/g, m => map[m]);
+            return String(text ?? '').replace(/[&<>"']/g, m => map[m]);
         }
     </script>
 

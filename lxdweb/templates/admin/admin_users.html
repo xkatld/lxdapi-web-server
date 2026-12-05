@@ -491,11 +491,11 @@
                     <tr class="hover">
                         <td>
                             <label>
-                                <input type="checkbox" class="checkbox checkbox-xs user-checkbox" data-user-id="${user.ID}" data-username="${user.Username}" data-container-count="${containerCount}" onchange="updateSelection()" />
+                                <input type="checkbox" class="checkbox checkbox-xs user-checkbox" data-user-id="${escapeHtml(user.ID)}" data-username="${escapeHtml(user.Username)}" data-container-count="${containerCount}" onchange="updateSelection()" />
                             </label>
                         </td>
-                        <td class="text-xs text-gray-700">${user.ID}</td>
-                        <td><span class="font-medium text-gray-800">${user.Username}</span></td>
+                        <td class="text-xs text-gray-700">${escapeHtml(user.ID)}</td>
+                        <td><span class="font-medium text-gray-800">${escapeHtml(user.Username)}</span></td>
                         <td><span class="text-xs">${containerCount} 个</span></td>
                         <td class="text-xs text-gray-600">${usedCPU} / ${cpuQuota}</td>
                         <td class="text-xs text-gray-600">${usedMem} / ${memQuota} MB</td>
@@ -503,9 +503,9 @@
                         <td>${statusBadge}</td>
                         <td>
                             <div class="flex gap-1">
-                                <a href="/admin/users/${user.ID}" class="px-2 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition">详情</a>
-                                <button onclick="showEditModal(${user.ID})" class="px-2 py-1 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition">编辑</button>
-                                <button onclick="deleteUser(${user.ID}, '${user.Username}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
+                                <a href="/admin/users/${escapeHtml(user.ID)}" class="px-2 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition">详情</a>
+                                <button onclick="showEditModal(${Number(user.ID)})" class="px-2 py-1 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition">编辑</button>
+                                <button onclick="deleteUser(${Number(user.ID)}, ${escapeHtml(JSON.stringify(user.Username))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
                             </div>
                         </td>
                     </tr>

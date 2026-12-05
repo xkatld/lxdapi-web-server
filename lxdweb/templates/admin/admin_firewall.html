@@ -230,15 +230,15 @@
             
             if (status && status.running === true) {
                 const version = status.version || '0.4.1';
-                statusText.html(`OpenGFW ${version} 运行中`);
+                statusText.text(`OpenGFW ${version} 运行中`);
                 statusText.removeClass('text-gray-700').addClass('text-green-700');
                 const rules = status.active_rules || 0;
                 const uptime = status.uptime || '刚启动';
-                details.html(`活跃规则: ${rules} | 运行时间: ${uptime}`);
+                details.text(`活跃规则: ${rules} | 运行时间: ${uptime}`);
             } else {
-                statusText.html('OpenGFW 已停止');
+                statusText.text('OpenGFW 已停止');
                 statusText.removeClass('text-green-700').addClass('text-gray-700');
-                details.html('服务未运行');
+                details.text('服务未运行');
             }
         }
 

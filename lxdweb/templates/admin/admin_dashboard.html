@@ -180,15 +180,15 @@
                     let systemHtml = `
                         <div class="flex justify-between py-1">
                             <span class="text-xs text-gray-600">系统架构</span>
-                            <span class="text-xs font-medium">${data.system.arch}</span>
+                            <span class="text-xs font-medium">${escapeHtml(data.system.arch)}</span>
                         </div>
                         <div class="flex justify-between py-1">
                             <span class="text-xs text-gray-600">发行版</span>
-                            <span class="text-xs font-medium">${data.system.distribution}</span>
+                            <span class="text-xs font-medium">${escapeHtml(data.system.distribution)}</span>
                         </div>
                         <div class="flex justify-between py-1">
                             <span class="text-xs text-gray-600">LXD 版本</span>
-                            <span class="text-xs font-medium">${data.system.lxd_version}</span>
+                            <span class="text-xs font-medium">${escapeHtml(data.system.lxd_version)}</span>
                         </div>
                     `;
                     $('#systemInfo').html(systemHtml);
@@ -230,7 +230,7 @@
                             <div>
                                 <div class="flex justify-between mb-1">
                                     <span class="text-xs font-medium text-gray-700">内存</span>
-                                    <span class="text-xs font-semibold text-green-600">${data.memory.used_str} / ${data.memory.total_str}</span>
+                                    <span class="text-xs font-semibold text-green-600">${escapeHtml(data.memory.used_str)} / ${escapeHtml(data.memory.total_str)}</span>
                                 </div>
                                 <div class="w-full bg-gray-200 rounded-full h-2">
                                     <div class="bg-green-600 h-2 rounded-full" style="width: ${memPercent}%"></div>
@@ -246,8 +246,8 @@
                             resourcesHtml += `
                                 <div>
                                     <div class="flex justify-between mb-1">
-                                        <span class="text-xs font-medium text-gray-700">硬盘 ${disk.name}</span>
-                                        <span class="text-xs font-semibold text-orange-600">${disk.used_str} / ${disk.total_str}</span>
+                                        <span class="text-xs font-medium text-gray-700">硬盘 ${escapeHtml(disk.name)}</span>
+                                        <span class="text-xs font-semibold text-orange-600">${escapeHtml(disk.used_str)} / ${escapeHtml(disk.total_str)}</span>
                                     </div>
                                     <div class="w-full bg-gray-200 rounded-full h-2">
                                         <div class="bg-orange-600 h-2 rounded-full" style="width: ${diskPercent}%"></div>
@@ -274,8 +274,8 @@
                         resourcesHtml += `
                             <div>
                                 <div class="flex justify-between items-center flex-wrap gap-2">
-                                    <span class="text-xs"><span class="text-gray-600">带宽 </span><span class="font-medium text-blue-600">↓${data.network.rx_speed_str || '0 B/s'}</span><span class="text-gray-400">|</span><span class="font-medium text-green-600">↑${data.network.tx_speed_str || '0 B/s'}</span></span>
-                                    <span class="text-xs"><span class="text-gray-600">流量</span><span class="font-medium"> ↓${data.network.rx_bytes_str} ↑${data.network.tx_bytes_str}</span></span>
+                                    <span class="text-xs"><span class="text-gray-600">带宽 </span><span class="font-medium text-blue-600">↓${escapeHtml(data.network.rx_speed_str || '0 B/s')}</span><span class="text-gray-400">|</span><span class="font-medium text-green-600">↑${escapeHtml(data.network.tx_speed_str || '0 B/s')}</span></span>
+                                    <span class="text-xs"><span class="text-gray-600">流量</span><span class="font-medium"> ↓${escapeHtml(data.network.rx_bytes_str)} ↑${escapeHtml(data.network.tx_bytes_str)}</span></span>
                                 </div>
                             </div>
                         `;

@@ -132,7 +132,7 @@
                         applyFiltersAndSort();
                         renderTemplates();
                     } else {
-                        $('#templatesContent').html('<p class="text-center py-8 text-error">加载失败: ' + (result.msg || '未知错误') + '</p>');
+                        $('#templatesContent').html('<p class="text-center py-8 text-error">加载失败: ' + escapeHtml(result.msg || '未知错误') + '</p>');
                     }
                 },
                 error: function(xhr) {
@@ -140,7 +140,7 @@
                     if (xhr.responseJSON && xhr.responseJSON.msg) {
                         errorMsg = xhr.responseJSON.msg;
                     }
-                    $('#templatesContent').html('<p class="text-center py-8 text-error">' + errorMsg + '</p>');
+                    $('#templatesContent').html('<p class="text-center py-8 text-error">' + escapeHtml(errorMsg) + '</p>');
                 }
             });
         }
@@ -226,21 +226,21 @@
                     <tr class="hover">
                         <td>
                             <label>
-                                <input type="checkbox" class="checkbox checkbox-xs template-checkbox" data-fingerprint="${t.fingerprint}" onchange="updateSelection()" />
+                                <input type="checkbox" class="checkbox checkbox-xs template-checkbox" data-fingerprint="${escapeHtml(t.fingerprint)}" onchange="updateSelection()" />
                             </label>
                         </td>
-                        <td><span class="font-semibold text-gray-800 text-xs">${alias}</span></td>
-                        <td><code class="text-xs font-mono text-gray-600">${t.fingerprint.substring(0, 12)}...</code></td>
-                        <td><span class="px-2 py-1 text-xs font-medium text-gray-700 bg-gray-100 rounded">${t.architecture}</span></td>
-                        <td class="text-xs text-gray-700">${os}</td>
-                        <td class="text-xs text-gray-700">${release}</td>
-                        <td class="text-xs text-gray-700">${t.size_human}</td>
+                        <td><span class="font-semibold text-gray-800 text-xs">${escapeHtml(alias)}</span></td>
+                        <td><code class="text-xs font-mono text-gray-600">${escapeHtml(t.fingerprint.substring(0, 12))}...</code></td>
+                        <td><span class="px-2 py-1 text-xs font-medium text-gray-700 bg-gray-100 rounded">${escapeHtml(t.architecture)}</span></td>
+                        <td class="text-xs text-gray-700">${escapeHtml(os)}</td>
+                        <td class="text-xs text-gray-700">${escapeHtml(release)}</td>
+                        <td class="text-xs text-gray-700">${escapeHtml(t.size_human)}</td>
                         <td>${publicBadge}${autoUpdateBadge}</td>
                         <td class="text-xs text-gray-500">${uploadTime}</td>
                         <td>
                             <div class="flex gap-1">
-                                <button onclick="showPermissionModal('${t.fingerprint}', '${alias}')" class="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition">权限</button>
-                                <button onclick="deleteTemplate('${t.fingerprint}', '${alias}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
+                                <button onclick="showPermissionModal(${escapeHtml(JSON.stringify(t.fingerprint))}, ${escapeHtml(JSON.stringify(alias))})" class="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition">权限</button>
+                                <button onclick="deleteTemplate(${escapeHtml(JSON.stringify(t.fingerprint))}, ${escapeHtml(JSON.stringify(alias))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
                             </div>
                         </td>
                     </tr>

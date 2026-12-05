@@ -108,6 +108,11 @@
 <div id="toastContainer" class="toast-container"></div>
 
 <script>
+    function escapeHtml(text) {
+        const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' };
+        return String(text ?? '').replace(/[&<>"']/g, character => entities[character]);
+    }
+
     function showToast(type, message) {
         const icons = {
             'success': '✓',
@@ -144,11 +149,12 @@
             }
         }
         
+        const safeType = Object.prototype.hasOwnProperty.call(icons, type) ? type : 'info';
         const toast = document.createElement('div');
-        toast.className = `toast-item toast-${type}`;
+        toast.className = `toast-item toast-${safeType}`;
         toast.innerHTML = `
-            <div class="toast-icon">${icons[type] || icons.info}</div>
-            <div class="toast-content">${message}</div>
+            <div class="toast-icon">${icons[safeType]}</div>
+            <div class="toast-content">${escapeHtml(message)}</div>
             <div class="toast-close" onclick="this.parentElement.remove()">×</div>
         `;
         

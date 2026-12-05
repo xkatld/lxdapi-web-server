@@ -334,14 +334,14 @@
                 
                 html += `
                     <tr class="hover">
-                        <td><span class="font-semibold text-gray-800 text-xs">${c.Name}</span></td>
+                        <td><span class="font-semibold text-gray-800 text-xs">${escapeHtml(c.Name)}</span></td>
                         <td>${statusBadge}</td>
-                        <td class="text-xs text-gray-700">${c.CPU || 1}核</td>
+                        <td class="text-xs text-gray-700">${escapeHtml(c.CPU || 1)}核</td>
                         <td class="text-xs text-gray-700">${formatMB(c.Memory)}</td>
                         <td class="text-xs text-gray-700">${formatMB(c.Disk)}</td>
-                        <td class="text-xs text-gray-700">${trafficDisplay}</td>
+                        <td class="text-xs text-gray-700">${escapeHtml(trafficDisplay)}</td>
                         <td>
-                            <a href="/admin/containers/${c.Name}" class="px-2 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition">详情</a>
+                            <a href="/admin/containers/${encodeURIComponent(c.Name)}" class="px-2 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition">详情</a>
                         </td>
                     </tr>
                 `;

@@ -102,7 +102,7 @@
                         poolsData = result.data.pools || [];
                         renderPools();
                     } else {
-                        $('#poolsContent').html('<p class="text-center py-8 text-error">加载失败: ' + (result.msg || '未知错误') + '</p>');
+                        $('#poolsContent').html('<p class="text-center py-8 text-error">加载失败: ' + escapeHtml(result.msg || '未知错误') + '</p>');
                     }
                 },
                 error: function(xhr) {
@@ -138,32 +138,32 @@
             poolsData.forEach(p => {
                 const statusBadge = p.status === 'Created' 
                     ? '<span class="px-2 py-0.5 text-xs font-medium text-green-700 bg-green-100 rounded-full">正常</span>'
-                    : `<span class="px-2 py-0.5 text-xs font-medium text-gray-600 bg-gray-100 rounded-full">${p.status}</span>`;
+                    : `<span class="px-2 py-0.5 text-xs font-medium text-gray-600 bg-gray-100 rounded-full">${escapeHtml(p.status)}</span>`;
                 
                 const priorityBadge = p.priority === 0
                     ? '<span class="px-2 py-0.5 text-xs font-medium text-gray-500 bg-gray-100 rounded-full">禁用</span>'
-                    : `<span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded-full">${p.priority}</span>`;
+                    : `<span class="px-2 py-0.5 text-xs font-medium text-blue-700 bg-blue-100 rounded-full">${escapeHtml(p.priority)}</span>`;
 
                 const usagePercent = p.usage_percent ? p.usage_percent.toFixed(1) : 0;
                 const usageColor = usagePercent > 80 ? 'bg-red-500' : usagePercent > 60 ? 'bg-yellow-500' : 'bg-green-500';
 
                 html += `
                     <tr class="hover">
-                        <td><span class="font-semibold text-gray-800 text-sm">${p.name}</span></td>
-                        <td><span class="px-2 py-1 text-xs font-medium text-gray-700 bg-gray-100 rounded">${p.driver}</span></td>
+                        <td><span class="font-semibold text-gray-800 text-sm">${escapeHtml(p.name)}</span></td>
+                        <td><span class="px-2 py-1 text-xs font-medium text-gray-700 bg-gray-100 rounded">${escapeHtml(p.driver)}</span></td>
                         <td>${statusBadge}</td>
-                        <td class="text-xs text-gray-700">${p.used_by} 个容器</td>
+                        <td class="text-xs text-gray-700">${escapeHtml(p.used_by)} 个容器</td>
                         <td>
                             <div class="flex items-center gap-2">
                                 <div class="w-24 bg-gray-200 rounded-full h-2">
                                     <div class="${usageColor} h-2 rounded-full" style="width: ${usagePercent}%"></div>
                                 </div>
-                                <span class="text-xs text-gray-600">${p.used_space} / ${p.total_space}</span>
+                                <span class="text-xs text-gray-600">${escapeHtml(p.used_space)} / ${escapeHtml(p.total_space)}</span>
                             </div>
                         </td>
                         <td>${priorityBadge}</td>
                         <td>
-                            <button onclick="showPriorityModal('${p.name}', ${p.priority})" class="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition">设置优先级</button>
+                            <button onclick="showPriorityModal(${escapeHtml(JSON.stringify(p.name))},${Number(p.priority)})" class="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition">设置优先级</button>
                         </td>
                     </tr>
                 `;

@@ -413,15 +413,15 @@
 
                 html += `
                     <tr class="hover">
-                        <td><input type="checkbox" class="checkbox checkbox-xs pool-checkbox" value="${pool.IPAddress}" ${checked} ${disabled} onchange="togglePoolSelect('${pool.IPAddress}')"></td>
-                        <td><code class="text-xs font-mono text-blue-600">${pool.IPAddress}</code></td>
-                        <td><span class="px-2 py-0.5 text-xs font-medium text-gray-700 bg-gray-100 rounded border border-gray-200">${pool.Interface}</span></td>
+                        <td><input type="checkbox" class="checkbox checkbox-xs pool-checkbox" value="${escapeHtml(pool.IPAddress)}" ${checked} ${disabled} onchange="togglePoolSelect(${escapeHtml(JSON.stringify(pool.IPAddress))})"></td>
+                        <td><code class="text-xs font-mono text-blue-600">${escapeHtml(pool.IPAddress)}</code></td>
+                        <td><span class="px-2 py-0.5 text-xs font-medium text-gray-700 bg-gray-100 rounded border border-gray-200">${escapeHtml(pool.Interface)}</span></td>
                         <td>${statusBadge}</td>
-                        <td class="text-xs text-gray-600">${pool.Note || '-'}</td>
+                        <td class="text-xs text-gray-600">${escapeHtml(pool.Note || '-')}</td>
                         <td class="text-xs text-gray-500">${createdAt}</td>
                         <td>
                             ${pool.Status === 'available' 
-                                ? `<button onclick="deleteIP('${pool.IPAddress}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>`
+                                ? `<button onclick="deleteIP(${escapeHtml(JSON.stringify(pool.IPAddress))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>`
                                 : '<span class="text-xs text-gray-400">使用中</span>'
                             }
                         </td>
@@ -596,14 +596,14 @@
 
                 html += `
                     <tr class="hover">
-                        <td><input type="checkbox" class="checkbox checkbox-xs binding-checkbox" value="${bindingKey}" ${checked} onchange="toggleBindingSelect('${containerName}', '${ipAddress}')"></td>
-                        <td><a href="/admin/containers/${containerName}" class="link link-primary text-xs">${containerName}</a></td>
-                        <td><code class="text-xs font-mono text-blue-600">${ipAddress}</code></td>
-                        <td class="text-xs text-gray-600">${userID}</td>
+                        <td><input type="checkbox" class="checkbox checkbox-xs binding-checkbox" value="${escapeHtml(bindingKey)}" ${checked} onchange="toggleBindingSelect(${escapeHtml(JSON.stringify(containerName))}, ${escapeHtml(JSON.stringify(ipAddress))})"></td>
+                        <td><a href="/admin/containers/${encodeURIComponent(containerName)}" class="link link-primary text-xs">${escapeHtml(containerName)}</a></td>
+                        <td><code class="text-xs font-mono text-blue-600">${escapeHtml(ipAddress)}</code></td>
+                        <td class="text-xs text-gray-600">${escapeHtml(userID)}</td>
                         <td>${statusBadge}</td>
                         <td class="text-xs text-gray-500">${createTime}</td>
                         <td>
-                            <button onclick="releaseBinding('${containerName}', '${ipAddress}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button>
+                            <button onclick="releaseBinding(${escapeHtml(JSON.stringify(containerName))}, ${escapeHtml(JSON.stringify(ipAddress))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">释放</button>
                         </td>
                     </tr>
                 `;

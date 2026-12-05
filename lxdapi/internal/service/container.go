@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 )
@@ -50,6 +52,24 @@ func (caller ContainerCaller) owner_policy(container *models.Container) (*models
 }
 
 var ErrTemplateForbidden = errors.New("无权使用该容器模板")
+
+func ValidateContainerRemark(remark string) error {
+	if !utf8.ValidString(remark) {
+		return fmt.Errorf("备注包含无效字符")
+	}
+	if utf8.RuneCountInString(remark) > 20 {
+		return fmt.Errorf("备注长度不能超过20个字符")
+	}
+	for _, r := range remark {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("备注不能包含控制字符")
+		}
+		if strings.ContainsRune("<>\"'", r) {
+			return fmt.Errorf("备注不能包含危险 HTML 字符")
+		}
+	}
+	return nil
+}
 
 func TemplateAllowed(template models.Template, username string) bool {
 	if username == "" {
@@ -345,6 +365,9 @@ func (s *ContainerService) CreateAs(ctx context.Context, caller ContainerCaller,
 	req := *input
 	if !lxc.ValidContainerName(req.Name) || !lxc.ValidImageIdentifier(req.Image) {
 		return fmt.Errorf("容器名称或镜像标识无效")
+	}
+	if err := ValidateContainerRemark(req.Remark); err != nil {
+		return err
 	}
 
 	var user *models.User
@@ -1614,8 +1637,8 @@ func (s *ContainerService) UpdateConfigAs(ctx context.Context, caller ContainerC
 	}
 
 	if req.Remark != nil {
-		if len(*req.Remark) > 20 {
-			return nil, fmt.Errorf("备注长度不能超过20个字符")
+		if err := ValidateContainerRemark(*req.Remark); err != nil {
+			return nil, err
 		}
 		dbUpdates["remark"] = *req.Remark
 		updated = append(updated, "remark")

@@ -590,6 +590,12 @@ func UpdateContainerConfig(c *gin.Context) {
 		response.Error(c, 400, "资源与限制参数不能为负数")
 		return
 	}
+	if req.Remark != nil {
+		if err := service.ValidateContainerRemark(*req.Remark); err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+	}
 	if req.ReverseProxyLimit != nil && user.ReverseProxyLimit <= 0 && *req.ReverseProxyLimit > max(container.ReverseProxyLimit, 0) {
 		response.Error(c, 400, "反向代理配额不足")
 		return
@@ -1182,8 +1188,8 @@ func UpdateContainerRemark(c *gin.Context) {
 		return
 	}
 
-	if len(req.Remark) > 20 {
-		response.Error(c, 400, "备注长度不能超过20个字符")
+	if err := service.ValidateContainerRemark(req.Remark); err != nil {
+		response.Error(c, 400, err.Error())
 		return
 	}
 

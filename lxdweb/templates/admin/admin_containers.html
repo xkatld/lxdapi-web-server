@@ -395,7 +395,7 @@
                         applyFiltersAndSort();
                         renderContainers();
                     } else {
-                        $('#containersContent').html('<p class="text-center py-8 text-error">加载失败: ' + (result.msg || '未知错误') + '</p>');
+                        $('#containersContent').html('<p class="text-center py-8 text-error">加载失败: ' + escapeHtml(result.msg || '未知错误') + '</p>');
                     }
                 },
                 error: function(xhr) {
@@ -403,7 +403,7 @@
                     if (xhr.responseJSON && xhr.responseJSON.msg) {
                         errorMsg = xhr.responseJSON.msg;
                     }
-                    $('#containersContent').html('<p class="text-center py-8 text-error">' + errorMsg + '</p>');
+                    $('#containersContent').html('<p class="text-center py-8 text-error">' + escapeHtml(errorMsg) + '</p>');
                 }
             });
         }
@@ -546,17 +546,17 @@
                             <div class="flex justify-between items-start mb-3">
                                 <div class="flex items-center gap-2 flex-1 min-w-0">
                                     <label class="cursor-pointer">
-                                        <input type="checkbox" class="checkbox checkbox-xs container-checkbox" data-hostname="${c.name}" onchange="updateSelection()" />
+                                        <input type="checkbox" class="checkbox checkbox-xs container-checkbox" data-hostname="${escapeHtml(c.name)}" onchange="updateSelection()" />
                                     </label>
-                                    <h3 class="font-semibold text-gray-800 text-base truncate">${c.name}</h3>
-                                    ${c.remark ? `<span class="badge badge-sm bg-blue-100 text-blue-700 border-blue-200">${c.remark}</span>` : ''}
+                                    <h3 class="font-semibold text-gray-800 text-base truncate">${escapeHtml(c.name)}</h3>
+                                    ${c.remark ? `<span class="badge badge-sm bg-blue-100 text-blue-700 border-blue-200">${escapeHtml(c.remark)}</span>` : ''}
                                 </div>
                                 ${statusBadge}
                             </div>
                             <div class="bg-gradient-to-br from-gray-50 to-gray-100 rounded-md p-3 mb-3 space-y-1.5 text-xs">
                                 <div class="flex items-center justify-between">
                                     <span class="text-gray-600">CPU</span>
-                                    <span class="font-medium text-gray-800">${(c.cpu_usage || 0).toFixed(1)}% / ${c.cpu || 1}核</span>
+                                    <span class="font-medium text-gray-800">${(c.cpu_usage || 0).toFixed(1)}% / ${escapeHtml(c.cpu || 1)}核</span>
                                 </div>
                                 <div class="flex items-center justify-between">
                                     <span class="text-gray-600">内存</span>
@@ -568,14 +568,14 @@
                                 </div>
                                 <div class="flex items-center justify-between">
                                     <span class="text-gray-600">流量</span>
-                                    <span class="font-medium text-gray-800">${trafficDisplay}</span>
+                                    <span class="font-medium text-gray-800">${escapeHtml(trafficDisplay)}</span>
                                 </div>
                             </div>
                             <div class="flex gap-2">
-                                <a href="/admin/containers/${c.name}" class="flex-1 px-2 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition text-center block">详情</a>
-                                <button onclick="syncContainer('${c.name}')" class="flex-1 px-2 py-1.5 text-xs font-medium text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded transition text-center">同步</button>
-                                <button onclick="showUpdateConfigModal('${c.name}')" class="flex-1 px-2 py-1.5 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition text-center">配置</button>
-                                <button onclick="deleteContainer('${c.name}')" class="flex-1 px-2 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition text-center">删除</button>
+                                <a href="/admin/containers/${encodeURIComponent(c.name)}" class="flex-1 px-2 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition text-center block">详情</a>
+                                <button onclick="syncContainer(${escapeHtml(JSON.stringify(c.name))})" class="flex-1 px-2 py-1.5 text-xs font-medium text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded transition text-center">同步</button>
+                                <button onclick="showUpdateConfigModal(${escapeHtml(JSON.stringify(c.name))})" class="flex-1 px-2 py-1.5 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition text-center">配置</button>
+                                <button onclick="deleteContainer(${escapeHtml(JSON.stringify(c.name))})" class="flex-1 px-2 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition text-center">删除</button>
                             </div>
                         </div>
                     </div>
@@ -637,29 +637,29 @@
                     (c.traffic_usage || '-');
                 
                 const remarkBadge = c.remark ? 
-                    `<span class="badge badge-sm bg-blue-100 text-blue-700 border-blue-200">${c.remark}</span>` : 
+                    `<span class="badge badge-sm bg-blue-100 text-blue-700 border-blue-200">${escapeHtml(c.remark)}</span>` : 
                     '<span class="text-xs text-gray-400">-</span>';
                 
                 html += `
                     <tr class="hover">
                         <td>
                             <label>
-                                <input type="checkbox" class="checkbox checkbox-xs container-checkbox" data-hostname="${c.name}" onchange="updateSelection()" />
+                                <input type="checkbox" class="checkbox checkbox-xs container-checkbox" data-hostname="${escapeHtml(c.name)}" onchange="updateSelection()" />
                             </label>
                         </td>
-                        <td><span class="font-semibold text-gray-800 text-xs">${c.name}</span></td>
+                        <td><span class="font-semibold text-gray-800 text-xs">${escapeHtml(c.name)}</span></td>
                         <td>${remarkBadge}</td>
                         <td>${statusBadge}</td>
-                        <td class="text-xs text-gray-700">${(c.cpu_usage || 0).toFixed(1)}% / ${c.cpu || 1}核</td>
+                        <td class="text-xs text-gray-700">${(c.cpu_usage || 0).toFixed(1)}% / ${escapeHtml(c.cpu || 1)}核</td>
                         <td class="text-xs text-gray-700">${memoryDisplay}</td>
                         <td class="text-xs text-gray-700">${diskDisplay}</td>
-                        <td class="text-xs text-gray-700">${trafficDisplay}</td>
+                        <td class="text-xs text-gray-700">${escapeHtml(trafficDisplay)}</td>
                         <td>
                             <div class="flex gap-1">
-                                <a href="/admin/containers/${c.name}" class="px-2 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition">详情</a>
-                                <button onclick="syncContainer('${c.name}')" class="px-2 py-1 text-xs font-medium text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded transition">同步</button>
-                                <button onclick="showUpdateConfigModal('${c.name}')" class="px-2 py-1 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition">配置</button>
-                                <button onclick="deleteContainer('${c.name}')" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
+                                <a href="/admin/containers/${encodeURIComponent(c.name)}" class="px-2 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded transition">详情</a>
+                                <button onclick="syncContainer(${escapeHtml(JSON.stringify(c.name))})" class="px-2 py-1 text-xs font-medium text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded transition">同步</button>
+                                <button onclick="showUpdateConfigModal(${escapeHtml(JSON.stringify(c.name))})" class="px-2 py-1 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition">配置</button>
+                                <button onclick="deleteContainer(${escapeHtml(JSON.stringify(c.name))})" class="px-2 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">删除</button>
                             </div>
                     </td>
                     </tr>
@@ -1216,7 +1216,7 @@
                         templates.forEach(t => {
                             const label = t.alias || t.fingerprint.substring(0, 12);
                             const osInfo = t.os && t.release ? ` (${t.os} ${t.release})` : '';
-                            options += `<option value="${t.alias || t.fingerprint}">${label}${osInfo}</option>`;
+                            options += `<option value="${escapeHtml(t.alias || t.fingerprint)}">${escapeHtml(label)}${escapeHtml(osInfo)}</option>`;
                         });
                         
                         $('#selectImage').html(options);
