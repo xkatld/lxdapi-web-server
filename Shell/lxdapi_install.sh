@@ -99,10 +99,10 @@ deploy_lxdapi() {
     done
 
     if [[ "$download_source" == "github" ]]; then
-        latest_tag=$(curl -s https://api.github.com/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+        latest_tag=$(curl -s --connect-timeout 10 --max-time 30 https://api.github.com/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
         base_url="https://github.com/xkatld/lxdapi-web-server/releases/download"
     else
-        latest_tag=$(curl -s https://gitee.com/api/v5/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+        latest_tag=$(curl -s --connect-timeout 10 --max-time 30 https://gitee.com/api/v5/repos/xkatld/lxdapi-web-server/releases/latest | grep '"tag_name"' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
         base_url="https://gitee.com/xkatld/lxdapi-web-server/releases/download"
     fi
 
@@ -171,13 +171,13 @@ deploy_lxdapi() {
 replace_config_value() {
     local placeholder="$1" value="$2"
     if [[ "${3:-}" == string ]]; then
-        value=${value//\/\\}
-        value=${value//\"/\\\"}
-        value=${value//$'	'/\\t}
+        value=${value//\\/'\\'}
+        value=${value//\"/'\"'}
+        value=${value//$'\t'/'\t'}
     elif [[ ! "$value" =~ ^(0|[1-9][0-9]*)$ && "$value" != true && "$value" != false ]]; then
         err "配置值必须为整数或布尔值: $placeholder"
     fi
-    value=${value//\\/\\\\}
+    value=${value//\\/'\\'}
     value=${value//&/'\&'}
     value=${value//|/'\|'}
     sed -i "s|$placeholder|$value|g" "$config_file" || err "无法替换配置占位符: $placeholder"
@@ -359,7 +359,6 @@ EOF
     replace_config_value __SESSION_SECRET__ "$session_secret" string
     replace_config_value __TRAFFIC_INTERVAL__ "$traffic_interval"
     replace_config_value __TRAFFIC_BATCH_SIZE__ "$traffic_batch_size"
-    replace_config_value __AUTO_CLEANUP_DAYS__ "$auto_cleanup_days"
     replace_config_value __AUTO_CLEANUP_DAYS__ "$auto_cleanup_days"
     replace_config_value __TASK_BACKEND__ "$task_backend" string
     replace_config_value __DB_TYPE__ "$db_type" string
