@@ -374,8 +374,6 @@ func run() error {
 		systemAPI.GET("/users/:username/access-token", system.GetUserAccessToken)
 	}
 
-	r.GET("/api/port-range/config", admin.GetPortRangeConfig)
-
 	adminAPI := r.Group("/api/admin")
 	adminAPI.Use(middleware.BodyLimit(middleware.API_MAX_BODY_BYTES))
 	adminAPI.Use(middleware.AdminAuth())
@@ -449,6 +447,7 @@ func run() error {
 	userAPI.Use(middleware.UserAuthOrBasic())
 	{
 		userAPI.GET("/info", user.GetUserInfo)
+		userAPI.GET("/port-range/config", admin.GetPortRangeLimits)
 		userAPI.POST("/containers", user.CreateContainer)
 		userAPI.GET("/containers", user.ListContainers)
 		userAPI.GET("/containers/:name", user.GetContainer)
@@ -484,6 +483,7 @@ func run() error {
 	containerAPI.Use(middleware.ContainerAuth())
 	{
 		containerAPI.GET("/info", container.GetInfo)
+		containerAPI.GET("/port-range/config", admin.GetPortRangeLimits)
 		containerAPI.GET("/templates", container.GetTemplateList)
 		containerAPI.POST("/action", container.Action)
 		containerAPI.GET("/dns", container.GetDNS)

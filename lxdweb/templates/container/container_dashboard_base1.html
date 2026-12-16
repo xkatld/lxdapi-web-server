@@ -542,7 +542,7 @@
 
         async function loadPortRangeConfig() {
             try {
-                const response = await fetch('/api/port-range/config');
+                const response = await fetch('/api/container/port-range/config', { headers });
                 const result = await response.json();
                 if (result.code === 200 && result.data) {
                     portRangeConfig = result.data;

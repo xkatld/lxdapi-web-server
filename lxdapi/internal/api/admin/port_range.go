@@ -8,7 +8,7 @@ import (
 	"lxdapi/pkg/response"
 )
 
-func GetPortRangeConfig(c *gin.Context) {
+func load_port_range_config() models.PortRangeConfig {
 	var config models.PortRangeConfig
 	
 	if err := db.DB.First(&config).Error; err != nil {
@@ -23,7 +23,21 @@ func GetPortRangeConfig(c *gin.Context) {
 		db.DB.Create(&config)
 	}
 	
-	response.Success(c, config)
+	return config
+}
+
+func GetPortRangeConfig(c *gin.Context) {
+	response.Success(c, load_port_range_config())
+}
+
+func GetPortRangeLimits(c *gin.Context) {
+	config := load_port_range_config()
+	response.Success(c, gin.H{
+		"v4_port_start": config.V4PortStart,
+		"v4_port_end":   config.V4PortEnd,
+		"v6_port_start": config.V6PortStart,
+		"v6_port_end":   config.V6PortEnd,
+	})
 }
 
 func SavePortRangeConfig(c *gin.Context) {
